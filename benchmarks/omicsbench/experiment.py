@@ -435,7 +435,7 @@ def _write_report(out, report) -> None:
 
 
 def _agent_factory(args, data_root, work_root):
-    from pico.providers.clients import OpenAICompatibleModelClient
+    from kernel.providers.clients import OpenAICompatibleModelClient
 
     model = args.model
     base_url = args.base_url
@@ -449,8 +449,8 @@ def _agent_factory(args, data_root, work_root):
         _make_usage_tracker(client)
         if reasoning:
             client.request_options = {"reasoning_effort": reasoning}
-        from pico import EnvironmentProfile, Pico, SessionStore, WorkspaceContext
-        ws = Path(work_root) / ".pico"
+        from kernel import EnvironmentProfile, Kernel, SessionStore, WorkspaceContext
+        ws = Path(work_root) / ".kernel"
         ws.mkdir(parents=True, exist_ok=True)
         profile = EnvironmentProfile(
             name="omicsbench",
@@ -463,7 +463,7 @@ def _agent_factory(args, data_root, work_root):
                 "mkdir -p, cat heredoc) may be unavailable on this host.",
             ),
         )
-        return Pico(client, WorkspaceContext.build(Path(work_root)),
+        return Kernel(client, WorkspaceContext.build(Path(work_root)),
                     SessionStore(ws / "sessions"), environment=profile, wire_protocol="text",
                     approval_policy="auto", max_depth=0, max_steps=args.max_steps,
                     max_new_tokens=args.max_new_tokens,

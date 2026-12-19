@@ -2469,7 +2469,9 @@ def recent_runs(root, limit=20):
             'writes': record.get('writes', []),
         }
         for opt_key in ('role_decision', 'adaptive_summary', 'feedback', 'task_signature', 'student_registry_id',
-                        'reviews', 'delivery', 'run_id'):
+                        'reviews', 'delivery', 'run_id', 'output_path', 'logical_path', 'inputs_sha256',
+                        'request_id', 'delivery_id', 'task_id', 'student_admission', 'feedback_summary',
+                        'counts'):
             if opt_key in record:
                 row[opt_key] = record[opt_key]
         rows.append(row)

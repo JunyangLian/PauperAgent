@@ -68,7 +68,7 @@
 
 const $ = id => document.getElementById(id);
 const welcome = $('welcome').cloneNode(true);
-const state = {config:null, tree:null, goalId:'', nodeId:'', focusId:'', mode:'assistant', sessionId:'', taskId:'', messages:[], base:[], busy:false, switching:false, initializing:false, scopeEpoch:0, latestJob:null, job:null, repeatHubCandidate:null, repeatHubTeachingCase:'', repeatInputDir:'', repeatHubMessage:'', repeatWorkflowKey:'', repeatAdaptive:false};
+const state = {config:null, tree:null, goalId:'', nodeId:'', focusId:'', mode:'assistant', sessionId:'', taskId:'', messages:[], base:[], busy:false, switching:false, initializing:false, scopeEpoch:0, latestJob:null, job:null, repeatHubCandidate:null, repeatHubTeachingCase:'', repeatInputDir:'', repeatOutputParent:'deliveries', repeatDuplicate:null, repeatHubMessage:'', repeatWorkflowKey:'', repeatAdaptive:false};
 state.cooperation={planning:'balanced',implementation:'balanced'}; state.drafts=new Map(); state.uploading=0; state.savingCooperation=false;
 state.memorySharing={enabled:false,revision:0};state.savingSharing=false;
 state.activityOpen=new Map();
@@ -83,7 +83,7 @@ async function api(path,data,scope) {
   if(workspace)headers['X-GoalTree-Workspace']=workspace;
   if(data!==undefined){headers['Content-Type']='application/json';headers['X-Kernel-Token']=scope?.csrf??state.config.csrf;}
   const response=await fetch(path,data===undefined?{headers}:{method:'POST',headers,body:JSON.stringify(data)});
-  const value=await response.json(); if(!response.ok)throw new Error(value.error||'请求失败'); return value;
+  const value=await response.json(); if(!response.ok){const error=new Error(value.error||'请求失败');Object.assign(error,value);throw error;} return value;
 }
 function setBusy(value) {
   state.busy=value; $('send').disabled=value||state.switching||state.initializing; $('new-session').disabled=value||state.switching||state.initializing;
@@ -1219,33 +1219,64 @@ function repeatWorkflowCard(mode){
     input.value=state.repeatInputDir||'';
     input.addEventListener('input',()=>{state.repeatInputDir=input.value.trim();});
     card.append(label,input);
+    const outLabel=node('label','muted','输出父目录（每批自动分开保存到 <输出父目录>/<流程名>/<批次ID>/after_sales_review.json，不覆盖历史产物）');
+    const outInput=document.createElement('input');outInput.type='text';outInput.id='repeat-hub-output-parent';outInput.placeholder='deliveries';
+    outInput.value=state.repeatOutputParent||'deliveries';
+    outInput.addEventListener('input',()=>{state.repeatOutputParent=outInput.value.trim();});
+    card.append(outLabel,outInput);
     card.append(node('p','muted',`支持输入文件：${(info.supported_inputs||[]).join('、')||'orders.json、cancellations.json、messages.json、policy.json、policy.txt'}；输出路径：${info.output_path||'after_sales_review.json'}。输入目录必须位于当前工作区内；不连接真实退款或支付系统。`));
   }
   const adaptiveLbl=node('label','muted'),adaptiveBox=document.createElement('input');adaptiveBox.type='checkbox';adaptiveBox.id='repeat-hub-adaptive';
   adaptiveBox.checked=!!state.repeatAdaptive;adaptiveBox.addEventListener('change',()=>{state.repeatAdaptive=adaptiveBox.checked;});
   adaptiveLbl.append(adaptiveBox,document.createTextNode(' 启用自适应路由（Student 首稿优先，按需使用 Teacher/宿主校验）'));
   card.append(adaptiveLbl);
+  if(state.repeatDuplicate){
+    const dup=node('div','repeat-hub-duplicate');const p=state.repeatDuplicate;
+    dup.append(node('p','',`相同输入已有交付批次：任务 ${String(p.task_id||'').slice(0,8)} · 产物 ${p.output_path||'未报告'}。`));
+    const viewBtn=node('button','secondary-button','查看上次结果');viewBtn.type='button';viewBtn.id='repeat-hub-view-previous';viewBtn.addEventListener('click',()=>openRepeatTaskResult(p.task_id));
+    const newBtn=node('button','primary-button','新建批次（重新运行）');newBtn.type='button';newBtn.id='repeat-hub-new-batch';newBtn.addEventListener('click',()=>submitRepeatBatch('new_batch'));
+    dup.append(viewBtn,newBtn);card.append(dup);
+  }
   const run=node('button','primary-button','运行当前批次');run.type='button';run.id='repeat-hub-run-btn';
   const configured=mode==='offline'||state.config?.workflow_roles?.configured!==false;
   if(!configured)run.disabled=true;
-  run.addEventListener('click',async()=>{
-    run.disabled=true;const [name,version,sha256]=select.value.split('|');
-    const input_dir=mode==='offline'?'':($('repeat-hub-input-dir')?.value.trim()||'');
-    const prompt=`按冻结流程「${name}」处理当前工作区`;
-    try{
-      const job=await api('/api/tasks',{prompt,policy:'ask',workflow:{name,version:Number(version),sha256,input_dir},adaptive_routing:adaptiveBox.checked});
-      state.taskId=job.id;state.latestJob=job;state.base=[{role:'user',content:job.prompt}];
-      adoptGoal(job);if(isViewedJob(job))renderJob(job);setBusy(true);poll(job.id);
-      state.config=await api('/api/config').catch(()=>state.config);
-      if($('repeat-hub-dialog')?.open)$('repeat-hub-dialog').close();
-      toast('已提交到主工作台；写入前会等待审批，不会自动批准。');
-    }catch(error){
-      state.repeatHubMessage=/模型|配置|密钥|凭据/i.test(error.message)?error.message+'。请先到模型设置检查角色配置。':error.message;
-      renderRepeatHubGuidance();toast(error.message);
-    }finally{run.disabled=false;if(!configured)run.disabled=true;}
-  });
+  run.addEventListener('click',()=>submitRepeatBatch(''));
   card.append(run);
   return card;
+}
+async function submitRepeatBatch(duplicateAction){
+  const mode=repeatHubMode();const run=$('repeat-hub-run-btn');if(!run||run.disabled)return;
+  const select=$('repeat-hub-workflow-select');const [name,version,sha256]=select.value.split('|');
+  const input_dir=mode==='offline'?'':($('repeat-hub-input-dir')?.value.trim()||'');
+  const output_parent=mode==='offline'?'':($('repeat-hub-output-parent')?.value.trim()||'deliveries');
+  const adaptive=!!$('repeat-hub-adaptive')?.checked;
+  const prompt=`按冻结流程「${name}」处理当前工作区`;
+  const request_id=(globalThis.crypto?.randomUUID?crypto.randomUUID():`${Date.now()}-${Math.random().toString(36).slice(2)}`).replace(/[^A-Za-z0-9_-]/g,'').slice(0,64);
+  const workflow={name,version:Number(version),sha256,input_dir,request_id};
+  if(mode!=='offline'){workflow.auto_delivery=true;workflow.output_parent=output_parent||'deliveries';if(duplicateAction)workflow.duplicate_action=duplicateAction;}
+  run.disabled=true;
+  try{
+    const job=await api('/api/tasks',{prompt,policy:'ask',workflow,adaptive_routing:adaptive});
+    state.repeatDuplicate=null;state.repeatHubMessage='';
+    state.taskId=job.id;state.latestJob=job;state.base=[{role:'user',content:job.prompt}];
+    adoptGoal(job);if(isViewedJob(job))renderJob(job);setBusy(true);poll(job.id);
+    state.config=await api('/api/config').catch(()=>state.config);
+    if($('repeat-hub-dialog')?.open)$('repeat-hub-dialog').close();
+    toast('已提交到主工作台；写入前会等待审批，不会自动批准。');
+  }catch(error){
+    if(error.code==='duplicate_input'&&error.previous){state.repeatDuplicate=error.previous;state.repeatHubMessage='';renderRepeatHub();toast('相同输入已有交付批次，请选择查看上次结果或新建批次。');}
+    else{state.repeatHubMessage=/模型|配置|密钥|凭据/i.test(error.message)?error.message+'。请先到模型设置检查角色配置。':error.message;renderRepeatHubGuidance();toast(error.message);}
+  }finally{const configured=mode==='offline'||state.config?.workflow_roles?.configured!==false;run.disabled=!configured;}
+}
+async function openRepeatTaskResult(taskId){
+  try{
+    const job=await api('/api/tasks/'+taskId);
+    state.taskId=job.id;state.latestJob=job;state.base=[{role:'user',content:job.prompt}];
+    adoptGoal(job);if(isViewedJob(job))renderJob(job);
+    if(['running','queued','waiting_approval'].includes(job.status)){setBusy(true);poll(job.id);}
+    if($('repeat-hub-dialog')?.open)$('repeat-hub-dialog').close();
+    toast('已打开批次 '+String(taskId).slice(0,8)+' 的结果。');
+  }catch(error){toast(error.message);}
 }
 function repeatRunDetailCard(){
   const card=node('div','repeat-hub-card');card.append(node('h3','','运行详情'));
@@ -1261,6 +1292,8 @@ function repeatRunDetailCard(){
   box.append(node('p','muted',`流程哈希 ${sha||'未报告'} · 运行 ${row.run_id||summary?.run_id||'未报告'}`));
   const tokens=(summary?.usage_reported||row.usage_reported)?`${summary?.input_tokens??row.input_tokens??'N/A'}/${summary?.output_tokens??row.output_tokens??'N/A'}`:'未报告';
   box.append(node('p','muted',`耗时 ${row.duration_ms??'未报告'} ms · Token 输入/输出 ${tokens}`));
+  const counts=summary?.counts||row.counts;
+  if(counts)box.append(node('p','muted',`计数：模型调用 ${counts.model_calls??0}（Student ${counts.student_calls??0} · Teacher ${counts.teacher_calls??0} · 复核 ${counts.reviewer_calls??0}）· 宿主执行 ${counts.host_executions??0} · 重试 ${counts.retries??0} · 模拟回复 ${counts.simulated_responses??0}`));
   const rd=summary?.role_decision||row.role_decision;
   if(rd&&rd.decisions){
     const parts=[];for(const r of ['teacher','student','reviewer']){const d=rd.decisions[r];if(d&&d.selected){const meta=d.selected_meta||{};parts.push(`${r}→${d.selected}@${meta.endpoint_origin||'?'}#${String(meta.deployment_fingerprint||'').slice(0,8)}(${d.reason||'ok'})`);}}
@@ -1292,8 +1325,15 @@ function repeatRunDetailCard(){
   }else box.append(node('p','muted','业务决定与证据：未报告'));
   if(summary?.writes||row.writes)box.append(node('p','muted','写入：'+JSON.stringify(summary?.writes||row.writes)));
   card.append(box);
-  if(rows.length>1){const hist=node('details','');const sum=document.createElement('summary');sum.textContent=`历史证据（最近 ${Math.min(rows.length,8)} 条，独立于本次运行）`;hist.append(sum);
-    for(const r of rows.slice(0,8)){const w=r.workflow||{};const stageText=(r.stages||[]).map(s=>`${s.stage||'stage'}:${s.requested_model||s.model||'—'}→${s.response_model||'未报告'}`).join(' · ');hist.append(node('p','muted',`${w.name||'workflow'} v${w.version??'?'} · ${String(w.sha256||'').slice(0,12)} · ${r.status||''} · ${r.duration_ms??'N/A'}ms · Token ${r.usage_reported?(r.input_tokens??'N/A')+'/'+(r.output_tokens??'N/A'):'未报告'}${stageText?' · '+stageText:''}`));}
+  const deliveries=rows.filter(r=>r.output_path||r.task_id||(r.writes&&r.writes.length));
+  if(deliveries.length){
+    const hist=node('div','repeat-hub-deliveries');hist.append(node('strong','','历史批次与产物（每批独立保存，不覆盖旧稿）'));
+    for(const r of deliveries.slice(0,12)){
+      const w=r.workflow||{};
+      const line=node('p','muted',`任务 ${String(r.task_id||'').slice(0,8)||'未报告'} · ${w.name||'workflow'} v${w.version??'?'} · ${r.status||''} · 产物 ${r.output_path||'未报告'} · 输入摘要 ${String(r.inputs_sha256||'').slice(0,10)||'未报告'} · ${r.duration_ms??'N/A'}ms`);
+      if(r.task_id){const b=node('button','secondary-button','打开结果');b.type='button';b.style.marginLeft='6px';b.addEventListener('click',()=>openRepeatTaskResult(r.task_id));line.append(b);}
+      hist.append(line);
+    }
     card.append(hist);
   }
   return card;

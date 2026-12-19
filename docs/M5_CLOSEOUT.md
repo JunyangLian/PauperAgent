@@ -1,6 +1,6 @@
 # M5 收尾复核 ｜ 换模型后能保留什么
 
-2026-12-18 · 对照 [M5 原报告](../M5_MODEL_SWAP_REPORT.md) 与 [新增变体回归](../tests/test_m5_business_replay.py)。
+2026-12-18 · 对照 [M5 本地模拟矩阵脚本](../scripts/m5_model_swap_demo.py) 与 [业务变体回归](../tests/test_m5_business_replay.py)。
 
 ## 结论
 
@@ -10,7 +10,7 @@ M5.1 补齐了真实模型换订单复跑的证据。GLM 完成一轮教学与�
 
 ## 如何核验证据
 
-原批次位于本地 validation/m5-model-swap-20261218-144719/。以下按业务请求统计，剔除探针和校准。逐笔检查请求模型、服务响应与认证匹配。
+M5 本地模拟矩阵的原始批次在开发机本地验证目录生成，不随公开仓库分发；以下按业务请求统计，剔除探针和校准。逐笔检查请求模型、服务响应与认证匹配。
 
 | 阶段 | 观察到的业务请求 | 可证明的行为 |
 |---|---|---|
@@ -20,7 +20,7 @@ M5.1 补齐了真实模型换订单复跑的证据。GLM 完成一轮教学与�
 | D | S1 一次 | 切回旧 Student，按原部署恢复此前有效的资产 |
 | E | S2 一次 | 默认绑定回滚后，已启动的任务仍由原 S2 完成 |
 
-四个随机 ID 通过两个本地模拟服务执行。原脚本的 _seed_teaching_asset 使用模拟回执预置指导资产，适合验证注入、隔离和恢复。该过程没有测量新 Student 的学习效果。Benchmark 的新入口与 Workbench 共用角色解析，本次核证覆盖相同快照下的模型、指纹和决策理由。
+四个随机 ID 通过两个本地模拟服务执行。原脚本的 `_seed_teaching_asset` 使用模拟回执预置指导资产，适合验证注入、隔离和恢复。该过程没有测量新 Student 的学习效果。Benchmark 的新入口与 Workbench 共用角色解析，本次核证覆盖相同快照下的模型、指纹和决策理由。
 
 ## M5 原始真实冒烟的范围
 
@@ -38,7 +38,7 @@ GLM → Flash 公开样例首次验收失败，同一样例第二次完成。原
 
 三次运行使用同一工作流哈希，每次仅有一次本地 Student 业务请求。新增用例验证的是产品执行链和受控输入变化。切换 Student 后没有重新教学。不能将三次模拟请求当作真实模型成功率。
 
-在 GoalTree 根目录复跑，需配套 GoalTree-Benchmark 位于同级目录。
+在 PauperAgent 仓库根目录离线复跑（本地模拟服务，无需 Benchmark 位于同级目录）：
 
 ~~~powershell
 python -B -X utf8 -m pytest -p no:cacheprovider -q -s tests/test_m5_business_replay.py tests/test_m5_model_swap.py
@@ -49,7 +49,7 @@ node --test tests/web_model_pool.test.cjs
 
 ## M5.1 真实新订单验收通过
 
-2026-12-18 · 本地批次 `validation/m5-transfer-live-20261218-150912-441233/`。已核对该批次的 `REPORT.md`、`summary.json`、`cups.json` 和 `explicit.json`。见[验收脚本](../scripts/verify_m5_transfer.py)与[业务判定实现](../kernel/retail_flow.py)。
+2026-12-18 · 真实模型批次在开发机本地验证目录生成，不随公开仓库分发。见[验收脚本](../scripts/verify_m5_transfer.py)与[业务判定实现](../kernel/retail_flow.py)。
 
 GLM 在示范订单 554495 上完成示范、规则归纳和回放，候选通过准入后发布到隔离工作区。流程 v1 的 SHA-256 为 `7ecd899a32474ca5bc4f60245dd7a64da725c8d1e5c6126bcfc72bf38c5d9b63`。两次复跑都绑定该版本。Flash 提取退款请求，宿主核对订单行、执行策略并计算金额。脚本自动批准写入本地审核草案，没有发起实际退款。
 

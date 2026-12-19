@@ -34,9 +34,10 @@ ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,100}\Z")
 
 
 class RequestError(Exception):
-    def __init__(self, message, status=400):
+    def __init__(self, message, status=400, payload=None):
         super().__init__(message)
         self.status = status
+        self.payload = dict(payload or {})
 
 
 def checked_id(value):
@@ -1457,6 +1458,43 @@ class Workbench:
                     raise RequestError('计划摘要格式不正确。')
                 if not resume_of:
                     raise RequestError('计划标识只能用于续跑。')
+            output_parent = self._normalize_output_parent(
+                workflow_request.get('output_parent') or workflow_request.get('output_dir') or '')
+            auto_delivery = bool(workflow_request.get('auto_delivery')) or bool(output_parent)
+            request_id = str(workflow_request.get('request_id') or '').strip()
+            if request_id and not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', request_id):
+                raise RequestError('请求标识格式不正确。')
+            duplicate_action = str(workflow_request.get('duplicate_action') or '').strip()
+            if duplicate_action not in {'', 'reuse', 'new_batch'}:
+                raise RequestError('未知的重复输入处理方式。')
+            if request_id and not resume_of:
+                previous = self._find_task_by_request_id(request_id)
+                if previous is not None:
+                    previous_run = previous.get('workflow_run') or {}
+                    if (previous_run.get('sha256') and previous_run.get('sha256') != frozen.get('sha256')):
+                        raise RequestError('该请求标识已用于其他流程批次，拒绝重复使用。', 409)
+                    return previous
+            if auto_delivery and not resume_of and duplicate_action != 'new_batch':
+                try:
+                    duplicate_inputs = self._workflow_inputs(frozen.get('workflow') or {}, input_dir)
+                    duplicate_sha = self._inputs_digest(duplicate_inputs)
+                except RequestError:
+                    duplicate_sha = ''
+                if duplicate_sha:
+                    duplicate = self._find_duplicate_delivery(
+                        frozen.get('sha256', ''), duplicate_sha)
+                    if duplicate is not None:
+                        if duplicate_action == 'reuse':
+                            existing = self.tasks.get(duplicate['task_id'])
+                            if existing is not None:
+                                return existing.view()
+                            saved = read_json(self.root / '.kernel/web/tasks' / (duplicate['task_id'] + '.json'), {})
+                            if saved:
+                                return saved
+                        raise RequestError(
+                            '相同输入已存在已完成的交付批次（任务 %s，产物 %s）。请选择查看上次结果，或明确新建批次。'
+                            % (duplicate['task_id'], duplicate['output_path'] or '未报告'),
+                            409, payload={'code': 'duplicate_input', 'previous': duplicate})
         prompt = data.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 16_000:
             raise RequestError("请输入任务，长度不超过 16000 字符。")
@@ -1529,6 +1567,10 @@ class Workbench:
                     'adaptive_routing': bool(data.get('adaptive_routing')),
                     'use_teaching': data.get('use_teaching', True) is not False,
                     'use_guard_rules': data.get('use_guard_rules', True) is not False,
+                    'output_parent': output_parent,
+                    'auto_delivery': auto_delivery,
+                    'request_id': '' if resume_of else request_id,
+                    'delivery_id': str(workflow_request.get('delivery_id') or ''),
                 }
                 if resume_of:
                     task.workflow_run['resume_of'] = resume_of
@@ -2047,6 +2089,9 @@ class Workbench:
                         'version': task.workflow_run['version'],
                         'sha256': task.workflow_run.get('sha256', ''),
                         'input_dir': task.workflow_run.get('input_dir', ''),
+                        'output_parent': task.workflow_run.get('output_parent', ''),
+                        'auto_delivery': bool(task.workflow_run.get('auto_delivery')),
+                        'delivery_id': task.workflow_run.get('delivery_id', ''),
                         'resume_of': task.id,
                         'plan_id': task.workflow_plan['plan_id'],
                         'plan_digest': task.workflow_plan['digest']}
@@ -2596,7 +2641,7 @@ class Workbench:
                     if not resolved.is_relative_to(root) or resolved.stat().st_size > 200_000:
                         continue
                     rel = resolved.relative_to(base).as_posix()
-                    if any(part.startswith('.') or part == '__pycache__' for part in Path(rel).parts):
+                    if any(part.startswith('.') or part in {'__pycache__', 'deliveries'} for part in Path(rel).parts):
                         continue
                     if rel in output_paths:
                         continue
@@ -2651,6 +2696,125 @@ class Workbench:
             [[name, hashlib.sha256(text.encode('utf-8')).hexdigest()]
              for name, text in sorted(inputs.items())],
             ensure_ascii=False).encode('utf-8')).hexdigest()
+
+    @staticmethod
+    def _stage_counts(calls, *, offline=False):
+        def is_model(stage):
+            model = str(stage.get('model') or '')
+            return model not in {'', 'offline', 'host:guard'} and not model.startswith(('engine:', 'host:'))
+        model_calls = [stage for stage in calls if is_model(stage)]
+        return {
+            'model_calls': len(model_calls),
+            'student_calls': sum(1 for stage in model_calls if stage.get('role') == 'worker'),
+            'teacher_calls': sum(1 for stage in model_calls if stage.get('role') == 'teacher'),
+            'reviewer_calls': sum(1 for stage in model_calls if stage.get('role') == 'reviewer'),
+            'host_executions': sum(1 for stage in calls
+                                   if str(stage.get('model') or '').startswith(('engine:', 'host:'))),
+            'simulated_responses': len(calls) if offline else 0,
+            'retries': sum(1 for stage in calls if 'retry' in str(stage.get('stage') or '')),
+            'escalations': sum(1 for stage in calls if stage.get('stage') == 'retail_escalate'),
+        }
+
+    @staticmethod
+    def _normalize_output_parent(value):
+        raw = str(value or '').strip().replace('\\', '/')
+        if not raw:
+            return ''
+        relative = Path(raw)
+        if (relative.is_absolute() or not relative.parts or '..' in relative.parts
+                or any(part in {'.', '..'} or part.startswith('.') or part == '__pycache__'
+                       for part in relative.parts)):
+            raise RequestError('输出父目录必须是工作区内的普通相对路径。')
+        return relative.as_posix().strip('/')
+
+    def _checked_output_rel(self, rel_path):
+        text = str(rel_path or '').strip().replace('\\', '/')
+        relative = Path(text)
+        if (not text or relative.is_absolute() or '..' in relative.parts
+                or any(part in {'.', '..'} or part.startswith('.') for part in relative.parts)):
+            raise RequestError('输出路径越出工作区或指向保留目录。')
+        probe = self.root
+        for part in relative.parts:
+            probe = probe / part
+            if probe.is_symlink():
+                raise RequestError('输出路径包含符号链接，已停止在写入之前。')
+        resolved = (self.root / relative).resolve()
+        if not resolved.is_relative_to(self.root):
+            raise RequestError('输出路径越出工作区。')
+        return relative.as_posix()
+
+    def _delivery_relpath(self, task_id, frozen, workflow_run, logical='after_sales_review.json'):
+        """Map the logical business filename to a concrete per-batch relative path.
+
+        Legacy requests without auto_delivery/output_parent keep writing the
+        logical filename at the workspace root for API compatibility.
+        """
+        parent_raw = self._normalize_output_parent((workflow_run or {}).get('output_parent'))
+        auto = bool((workflow_run or {}).get('auto_delivery')) or bool(parent_raw)
+        if not auto:
+            return logical
+        import re as _re
+        parent = parent_raw or 'deliveries'
+        slug = _re.sub(r'[^a-z0-9._-]+', '-', str(frozen.get('name') or 'workflow').lower()).strip('-') or 'workflow'
+        batch = str((workflow_run or {}).get('delivery_id') or task_id[:12])
+        return self._checked_output_rel(f'{parent}/{slug}/{batch}/{logical}')
+
+    def _snapshot_tasks(self, limit=400):
+        directory = self.root / '.kernel/web/tasks'
+        if not directory.is_dir():
+            return []
+        result = []
+        for path in sorted(directory.glob('*.json'), key=lambda item: item.stat().st_mtime, reverse=True)[:limit]:
+            saved = read_json(path, {})
+            if isinstance(saved, dict) and saved.get('id'):
+                result.append(saved)
+        return result
+
+    def _find_task_by_request_id(self, request_id):
+        for task in list(self.tasks.values()):
+            if (task.workflow_run or {}).get('request_id') == request_id:
+                return task.view()
+        for saved in self._snapshot_tasks():
+            if ((saved.get('workflow_run') or {}).get('request_id')) == request_id:
+                return saved
+        return None
+
+    def _find_duplicate_delivery(self, sha256, inputs_sha256, *, exclude_task_id=''):
+        """Find an already completed batch with identical workflow and inputs."""
+        candidates = []
+        seen = set()
+        for task in list(self.tasks.values()):
+            seen.add(task.id)
+            if task.id != exclude_task_id:
+                candidates.append((task.id, task.view()))
+        for saved in self._snapshot_tasks():
+            if saved.get('id') in seen or saved.get('id') == exclude_task_id:
+                continue
+            candidates.append((saved.get('id'), saved))
+        for task_id, view in candidates:
+            run = view.get('workflow_run') or {}
+            summary = view.get('workflow_summary') or {}
+            if (run.get('sha256') and run.get('sha256') != sha256):
+                continue
+            if summary.get('sha256') and summary.get('sha256') != sha256:
+                continue
+            if (summary.get('inputs_sha256') or '') != inputs_sha256:
+                continue
+            if view.get('status') != 'completed' or summary.get('status') != 'completed':
+                continue
+            output_path = summary.get('output_path') or next(
+                (item.get('path') for item in (summary.get('writes') or [])
+                 if isinstance(item, dict) and item.get('status') in {'committed', 'existing_verified'}), '')
+            return {
+                'task_id': task_id,
+                'run_id': summary.get('run_id') or view.get('run_id') or '',
+                'output_path': output_path,
+                'created_at': view.get('created_at') or summary.get('created_at') or '',
+                'workflow': {'name': run.get('name', ''), 'version': run.get('version'),
+                             'sha256': run.get('sha256', '')},
+                'inputs_sha256': inputs_sha256,
+            }
+        return None
 
     @staticmethod
     def _plan_digest(plan):
@@ -2768,7 +2932,7 @@ class Workbench:
         return plan
 
     def _persist_retail_plan(self, task, frozen, runner, content, inputs_sha256,
-                             input_dir, output_path, frozen_route=None):
+                             input_dir, output_path, frozen_route=None, extra=None):
         """Persist the retail draft before the first write approval."""
         import hashlib
         import secrets
@@ -2781,11 +2945,16 @@ class Workbench:
             'workflow': {'name': frozen['name'], 'version': frozen['version'],
                          'sha256': frozen['sha256']},
             'input_dir': input_dir, 'inputs_sha256': inputs_sha256,
+            'logical_path': 'after_sales_review.json',
+            'target_path': output_path,
             'draft': {'path': output_path, 'sha256': sha256, 'content': content},
             'writes': [{'path': output_path, 'kind': 'draft',
                         'sha256': sha256, 'content': content}],
             **({'frozen_route': frozen_route} if frozen_route else {}),
         }
+        for key in ('output_parent', 'delivery_id', 'request_id', 'deployment_snapshot'):
+            if extra and extra.get(key) not in (None, '', {}):
+                plan[key] = extra[key]
         plan['digest'] = self._plan_digest(plan)
         path = self._workflow_plan_path(plan_id)
         try:
@@ -2851,6 +3020,9 @@ class Workbench:
                 or writes[0].get('sha256') != draft.get('sha256')
                 or not isinstance(writes[0].get('content'), str)):
             raise RequestError('本批次计划中的写入内容校验失败。', 409)
+        target = self._checked_output_rel(draft.get('path'))
+        if plan.get('target_path') and self._checked_output_rel(plan['target_path']) != target:
+            raise RequestError('本批次计划的输出路径校验失败。', 409)
         return plan
 
     def _workflow_plan_block_reason(self, task):
@@ -2934,6 +3106,7 @@ class Workbench:
         inputs = self._workflow_inputs(workflow, input_dir)
         inputs_sha256 = self._inputs_digest(inputs)
         resume_of = wf_run.get('resume_of') or ''
+        target_rel = OUTPUT
         use_teaching = bool(wf_run.get('use_teaching', True))
         use_guard_rules = bool(wf_run.get('use_guard_rules', True))
         second_review = bool(wf_run.get('second_review', False))
@@ -2984,6 +3157,9 @@ class Workbench:
                 if not vr['valid']:
                     raise RequestError('原绑定模型部署或教学/守卫资产已不可用或已变更：' + '；'.join(vr['issues']), 409)
             content = plan['draft']['content']
+            target_rel = self._checked_output_rel(plan.get('target_path') or plan['draft']['path'])
+            if plan.get('delivery_id'):
+                task.workflow_run['delivery_id'] = plan['delivery_id']
             roles = self.workflow_roles(
                 task_signature=RETAIL, workflow_exists=True, execution_stage='execute',
                 admitted_student_fingerprint=admitted_fp, admitted_asset_binding=admitted_binding,
@@ -3008,6 +3184,14 @@ class Workbench:
                 'writes': [plan['draft']['path']], 'resumed': True,
             })
         else:
+            if task.workflow_run is not None and not task.workflow_run.get('delivery_id'):
+                task.workflow_run['delivery_id'] = task.id[:12]
+            target_rel = self._delivery_relpath(task.id, frozen, task.workflow_run or {})
+            probe = self.root / target_rel
+            if probe.is_symlink() or probe.is_dir():
+                raise RequestError('输出路径不可用（已存在目录或符号链接）：%s；请更换输出父目录后重试。' % target_rel)
+            if target_rel != OUTPUT and probe.exists():
+                raise RequestError('本批次输出路径已存在文件：%s；已保留现有文件，请新建批次或更换输出父目录。' % target_rel)
             try:
                 teacher, worker, reviewer, roles, resolution_info = self._workflow_clients_with_decision(
                     agent.model_client,
@@ -3366,12 +3550,23 @@ class Workbench:
                             asset_hashes = self._active_workflow_asset_hashes(
                                 RETAIL, student_model=student_model_name, student_fingerprint=student_fp)
                             frozen_route = freeze_route_binding(resolution_info, asset_hashes=asset_hashes)
+                        deployment_snapshot = {
+                            'model_source': ('offline' if self.workflow_offline else
+                                             'model_pool' if self._use_model_pool() else 'legacy'),
+                            'student_registry_id': adaptive_summary.get('student_registry_id', ''),
+                            'selected_model': adaptive_summary.get('selected_model', ''),
+                            'role_decision': resolution_info,
+                        }
                         plan = self._persist_retail_plan(
-                            task, frozen, runner, content, inputs_sha256, input_dir, OUTPUT, frozen_route=frozen_route,
-                        )
+                            task, frozen, runner, content, inputs_sha256, input_dir, target_rel,
+                            frozen_route=frozen_route,
+                            extra={'output_parent': (task.workflow_run or {}).get('output_parent', ''),
+                                   'delivery_id': (task.workflow_run or {}).get('delivery_id', ''),
+                                   'request_id': (task.workflow_run or {}).get('request_id', ''),
+                                   'deployment_snapshot': deployment_snapshot})
                         task_event('workflow_planned', {
                             'plan_id': plan['plan_id'], 'digest': plan['digest'],
-                            'writes': [OUTPUT], 'resumed': False, 'adaptive_route': adaptive_summary['adaptive_route'],
+                            'writes': [target_rel], 'resumed': False, 'adaptive_route': adaptive_summary['adaptive_route'],
                         })
 
         model_calls = [stage for stage in calls if stage.get('model') not in {'', 'offline', 'host:guard'} and not str(stage.get('model', '')).startswith(('engine:', 'host:'))]
@@ -3395,7 +3590,11 @@ class Workbench:
                        'duration_ms': stage.get('duration_ms'), 'input_tokens': stage.get('input_tokens'),
                        'output_tokens': stage.get('output_tokens')} for stage in calls],
             'trace': [], 'run_id': runner.run_id, 'inputs_sha256': inputs_sha256,
+            'counts': self._stage_counts(calls, offline=self.workflow_offline),
             'resumed': bool(resume_of), 'resume_of': resume_of, 'input_dir': input_dir,
+            'output_path': target_rel, 'logical_path': OUTPUT,
+            'delivery_id': str((task.workflow_run or {}).get('delivery_id') or ''),
+            'request_id': str((task.workflow_run or {}).get('request_id') or ''),
             'plan_id': (plan or {}).get('plan_id', ''), 'plan_digest': (plan or {}).get('digest', ''),
         }
         if failure_reason or not content:
@@ -3409,6 +3608,11 @@ class Workbench:
                     'adaptive_summary': adaptive_summary,
                     'task_signature': RETAIL,
                     'student_registry_id': adaptive_summary.get('student_registry_id', ''),
+                    'output_path': target_rel, 'logical_path': OUTPUT,
+                    'inputs_sha256': inputs_sha256,
+                    'request_id': base.get('request_id', ''),
+                    'delivery_id': base.get('delivery_id', ''),
+                    'task_id': task.id,
                 },
             )
             task.run_id = runner.run_id
@@ -3420,7 +3624,20 @@ class Workbench:
         state = TaskState.create(task.id, task.prompt, run_id=runner.run_id)
         agent.current_task_state = state
         agent.run_store.start_run(state)
-        target = self.root / OUTPUT
+        target = self.root / target_rel
+        guard = {'reason': ''}
+
+        def _adaptive_plan_still_valid():
+            try:
+                current_inputs = self._workflow_inputs(workflow, input_dir)
+            except RequestError as exc:
+                return '输入不可读取或已缺失：%s' % exc
+            if self._inputs_digest(current_inputs) != inputs_sha256:
+                return '审批期间输入已变化，已终止原计划的写入'
+            if target.is_symlink() or (target.exists() and not target.is_file()):
+                return '目标路径在审批期间发生变化，已终止写入'
+            return ''
+
         write_status = 'failed'
         if target.is_symlink():
             write_status = 'conflict'
@@ -3430,10 +3647,36 @@ class Workbench:
             except (OSError, UnicodeError):
                 write_status = 'conflict'
         else:
-            agent.execute_tool('write_file', {'path': OUTPUT, 'content': content})
-            metadata = dict(getattr(agent, '_last_tool_result_metadata', {}) or {})
-            tool_status = metadata.get('tool_status') or ''
-            write_status = ('committed' if tool_status == 'ok' else 'rejected' if tool_status == 'rejected' else 'failed')
+            why = _adaptive_plan_still_valid()
+            if why:
+                guard['reason'] = why
+                write_status = 'conflict'
+                task_event('workflow_write_blocked', {'path': target_rel, 'reason': why})
+            else:
+                original_approve = agent.approve
+
+                def guarded_approve(name, args, kind='safety'):
+                    allowed = original_approve(name, args, kind)
+                    if (allowed and name == 'write_file' and isinstance(args, dict)
+                            and args.get('path') == target_rel):
+                        reason_now = _adaptive_plan_still_valid()
+                        if reason_now:
+                            guard['reason'] = reason_now
+                            agent.last_approval_outcome = 'denied'
+                            task_event('workflow_write_blocked', {'path': target_rel, 'reason': reason_now})
+                            return False
+                    return allowed
+
+                agent.approve = guarded_approve
+                try:
+                    agent.execute_tool('write_file', {'path': target_rel, 'content': content})
+                    metadata = dict(getattr(agent, '_last_tool_result_metadata', {}) or {})
+                    tool_status = metadata.get('tool_status') or ''
+                    write_status = ('committed' if tool_status == 'ok' else 'rejected' if tool_status == 'rejected' else 'failed')
+                finally:
+                    agent.approve = original_approve
+                if write_status == 'committed' and guard['reason']:
+                    write_status = 'conflict'
 
         reviews = [dict(key=key, **item) for key, item in review['reviews'].items()]
         held = [item for item in reviews if item.get('decision') == 'hold']
@@ -3443,24 +3686,36 @@ class Workbench:
                     'failed': int(write_status == 'failed'),
                     'conflicts': int(write_status == 'conflict')}
         terminal = write_status in {'committed', 'existing_verified'}
+        if guard['reason']:
+            summary_reason = 'write_blocked:' + guard['reason']
+        elif write_status == 'conflict' and target_rel != OUTPUT:
+            summary_reason = '输出路径冲突，已保留现有文件；请新建批次或更换输出父目录。'
+        else:
+            summary_reason = ''
         if not terminal and write_status == 'rejected' and getattr(task, 'workflow_plan', None):
             if task.id not in self.recoverable_ids:
                 self.recoverable_ids.insert(0, task.id)
         summary = dict(base, status='completed' if terminal else 'needs_review',
                        items=len(reviews), held=len(held), reviews=reviews,
-                       writes=[{'path': OUTPUT, 'status': write_status}], delivery=delivery)
+                       writes=[{'path': target_rel, 'status': write_status}], delivery=delivery,
+                       **({'reason': summary_reason} if summary_reason else {}))
         task.run_id = runner.run_id
         task.workflow_summary = summary
         runner.save_run(
             self.root, status='completed' if terminal else 'needs_review',
-            inputs=inputs, writes=[OUTPUT] if terminal else [], prompt=task.prompt,
-            write_contents={OUTPUT: content} if terminal else {},
+            inputs=inputs, writes=[target_rel] if terminal else [], prompt=task.prompt,
+            write_contents={target_rel: content} if terminal else {},
             extra={
                 'role_decision': base['role_decision'],
                 'adaptive_summary': adaptive_summary,
                 'task_signature': RETAIL,
                 'student_registry_id': adaptive_summary.get('student_registry_id', ''),
                 'reviews': reviews, 'delivery': delivery,
+                'output_path': target_rel, 'logical_path': OUTPUT,
+                'inputs_sha256': inputs_sha256,
+                'request_id': base.get('request_id', ''),
+                'delivery_id': base.get('delivery_id', ''),
+                'task_id': task.id,
             },
         )
         task_event('workflow_completed' if terminal else 'workflow_partial', summary)
@@ -3469,11 +3724,18 @@ class Workbench:
         if resume_of:
             lines.append(f"继续原计划 {str((plan or {}).get('plan_id', ''))[:19]}：模型调用 0 次，草案沿用已持久化内容。")
         lines.append(f"自适应路由 {adaptive_summary['adaptive_route']}（模型 {adaptive_summary['selected_model'] or 'offline'}）。")
+        lines.append(f"产物路径：{target_rel}。")
         if adaptive_summary['teacher_skipped']:
             lines.append(f"跳过 Teacher：{adaptive_summary['teacher_skip_reason']}。")
         lines.append(f"逐项请求 {len(reviews)} 条：退款 {decision_counts.get('refund', 0)} · 换货 {decision_counts.get('exchange', 0)} · 暂缓 {decision_counts.get('hold', 0)} · 拒绝 {decision_counts.get('reject', 0)}。")
         if base['input_tokens'] is not None:
             lines.append(f"Token：{base['input_tokens']} 输入 / {base['output_tokens']} 输出。")
+        if guard['reason']:
+            lines.append(f'写入已终止：{guard["reason"]}；未覆盖任何现有文件。')
+        elif write_status == 'conflict':
+            lines.append('现有草案与计划内容不一致，已保留现有文件且未覆盖；请新建批次另存。')
+        elif not terminal:
+            lines.append(f'草案未写入：{write_status}。')
         return '\n'.join(lines), ('completed' if terminal else 'failed')
 
     def _execute_retail_workflow(self, task, agent, task_event, frozen, workflow):
@@ -3497,6 +3759,7 @@ class Workbench:
         resume_of = task.workflow_run.get('resume_of') or ''
         roles = self.workflow_roles()
         plan, content, failure_reason, resolution_info = None, None, '', None
+        target_rel = OUTPUT
         trace, stages, calls, model_calls, known, escalation = [], [], [], [], [], None
         if resume_of:
             plan = self._load_retail_workflow_plan(task.workflow_plan, frozen,
@@ -3507,6 +3770,9 @@ class Workbench:
                 if not vr['valid']:
                     raise RequestError('原绑定模型部署已不可用或已变更：' + '；'.join(vr['issues']), 409)
             content = plan['draft']['content']
+            target_rel = self._checked_output_rel(plan.get('target_path') or plan['draft']['path'])
+            if plan.get('delivery_id'):
+                task.workflow_run['delivery_id'] = plan['delivery_id']
             runner = RepeatableRunner(None, None, root=self.root, family=RETAIL, offline=True)
             runner.workflow = {'frozen': frozen, 'workflow': workflow}
             runner.run_id = 'resume_' + secrets.token_hex(8)
@@ -3521,6 +3787,14 @@ class Workbench:
                 'plan_id': plan['plan_id'], 'digest': plan['digest'],
                 'writes': [plan['draft']['path']], 'resumed': True})
         else:
+            if task.workflow_run is not None and not task.workflow_run.get('delivery_id'):
+                task.workflow_run['delivery_id'] = task.id[:12]
+            target_rel = self._delivery_relpath(task.id, frozen, task.workflow_run or {})
+            probe = self.root / target_rel
+            if probe.is_symlink() or probe.is_dir():
+                raise RequestError('输出路径不可用（已存在目录或符号链接）：%s；请更换输出父目录后重试。' % target_rel)
+            if target_rel != OUTPUT and probe.exists():
+                raise RequestError('本批次输出路径已存在文件：%s；已保留现有文件，请新建批次或更换输出父目录。' % target_rel)
             teacher, worker, reviewer, roles, resolution_info = self._workflow_clients_with_decision(
                 agent.model_client, task_signature=RETAIL)
             runner = RepeatableRunner(
@@ -3557,11 +3831,23 @@ class Workbench:
                 if resolution_info is not None:
                     from .role_router import freeze_route_binding
                     frozen_route = freeze_route_binding(resolution_info)
-                plan = self._persist_retail_plan(task, frozen, runner, content,
-                                                 inputs_sha256, input_dir, OUTPUT, frozen_route=frozen_route)
+                deployment_snapshot = {
+                    'model_source': ('offline' if self.workflow_offline else
+                                     'model_pool' if self._use_model_pool() else 'legacy'),
+                    'roles': ({key: roles.get(key) for key in ('mode', 'source', 'teacher', 'worker', 'configured')
+                               if isinstance(roles, dict) and key in roles} if isinstance(roles, dict) else {}),
+                    'role_decision': resolution_info,
+                }
+                plan = self._persist_retail_plan(
+                    task, frozen, runner, content, inputs_sha256, input_dir, target_rel,
+                    frozen_route=frozen_route,
+                    extra={'output_parent': (task.workflow_run or {}).get('output_parent', ''),
+                           'delivery_id': (task.workflow_run or {}).get('delivery_id', ''),
+                           'request_id': (task.workflow_run or {}).get('request_id', ''),
+                           'deployment_snapshot': deployment_snapshot})
                 task_event('workflow_planned', {
                     'plan_id': plan['plan_id'], 'digest': plan['digest'],
-                    'writes': [OUTPUT], 'resumed': False})
+                    'writes': [target_rel], 'resumed': False})
         base = {
             'name': frozen['name'], 'version': frozen['version'],
             'sha256': frozen['sha256'], 'family': RETAIL, 'roles': roles,
@@ -3587,8 +3873,12 @@ class Workbench:
                        'output_tokens': stage.get('output_tokens')}
                       for stage in calls],
             'trace': trace[:8], 'run_id': runner.run_id,
+            'counts': self._stage_counts(calls, offline=self.workflow_offline),
             'inputs_sha256': inputs_sha256, 'resumed': bool(resume_of),
             'resume_of': resume_of, 'input_dir': input_dir,
+            'output_path': target_rel, 'logical_path': OUTPUT,
+            'delivery_id': str((task.workflow_run or {}).get('delivery_id') or ''),
+            'request_id': str((task.workflow_run or {}).get('request_id') or ''),
             'plan_id': (plan or {}).get('plan_id', ''),
             'plan_digest': (plan or {}).get('digest', ''),
         }
@@ -3608,7 +3898,20 @@ class Workbench:
         state = TaskState.create(task.id, task.prompt, run_id=runner.run_id)
         agent.current_task_state = state
         agent.run_store.start_run(state)
-        target = self.root / OUTPUT
+        target = self.root / target_rel
+        guard = {'reason': ''}
+
+        def _plan_still_valid():
+            try:
+                current_inputs = self._workflow_inputs(workflow, input_dir)
+            except RequestError as exc:
+                return '输入不可读取或已缺失：%s' % exc
+            if self._inputs_digest(current_inputs) != inputs_sha256:
+                return '审批期间输入已变化，已终止原计划的写入'
+            if target.is_symlink() or (target.exists() and not target.is_file()):
+                return '目标路径在审批期间发生变化，已终止写入'
+            return ''
+
         write_status = 'failed'
         if target.is_symlink():
             write_status = 'conflict'
@@ -3620,11 +3923,37 @@ class Workbench:
             except (OSError, UnicodeError):
                 write_status = 'conflict'
         elif not target.exists():
-            agent.execute_tool('write_file', {'path': OUTPUT, 'content': content})
-            metadata = dict(getattr(agent, '_last_tool_result_metadata', {}) or {})
-            tool_status = metadata.get('tool_status') or ''
-            write_status = ('committed' if tool_status == 'ok' else
-                            'rejected' if tool_status == 'rejected' else 'failed')
+            why = _plan_still_valid()
+            if why:
+                guard['reason'] = why
+                write_status = 'conflict'
+                task_event('workflow_write_blocked', {'path': target_rel, 'reason': why})
+            else:
+                original_approve = agent.approve
+
+                def guarded_approve(name, args, kind='safety'):
+                    allowed = original_approve(name, args, kind)
+                    if (allowed and name == 'write_file' and isinstance(args, dict)
+                            and args.get('path') == target_rel):
+                        reason_now = _plan_still_valid()
+                        if reason_now:
+                            guard['reason'] = reason_now
+                            agent.last_approval_outcome = 'denied'
+                            task_event('workflow_write_blocked', {'path': target_rel, 'reason': reason_now})
+                            return False
+                    return allowed
+
+                agent.approve = guarded_approve
+                try:
+                    agent.execute_tool('write_file', {'path': target_rel, 'content': content})
+                    metadata = dict(getattr(agent, '_last_tool_result_metadata', {}) or {})
+                    tool_status = metadata.get('tool_status') or ''
+                    write_status = ('committed' if tool_status == 'ok' else
+                                    'rejected' if tool_status == 'rejected' else 'failed')
+                finally:
+                    agent.approve = original_approve
+                if write_status == 'committed' and guard['reason']:
+                    write_status = 'conflict'
         reviews = [dict(key=key, **item) for key, item in review['reviews'].items()]
         held = [item for item in reviews if item.get('decision') == 'hold']
         delivery = {'written': int(write_status == 'committed'),
@@ -3633,20 +3962,31 @@ class Workbench:
                     'failed': int(write_status == 'failed'),
                     'conflicts': int(write_status == 'conflict')}
         terminal = write_status in {'committed', 'existing_verified'}
+        if guard['reason']:
+            summary_reason = 'write_blocked:' + guard['reason']
+        elif write_status == 'conflict' and target_rel != OUTPUT:
+            summary_reason = '输出路径冲突，已保留现有文件；请新建批次或更换输出父目录。'
+        else:
+            summary_reason = ''
         if not terminal and write_status == 'rejected' and getattr(task, 'workflow_plan', None):
             if task.id not in self.recoverable_ids:
                 self.recoverable_ids.insert(0, task.id)
         summary = dict(base, status='completed' if terminal else 'needs_review',
                        items=len(reviews), held=len(held), reviews=reviews,
-                       writes=[{'path': OUTPUT, 'status': write_status}],
-                       delivery=delivery)
+                       writes=[{'path': target_rel, 'status': write_status}],
+                       delivery=delivery, **({'reason': summary_reason} if summary_reason else {}))
         task.run_id = runner.run_id
         task.workflow_summary = summary
         runner.save_run(self.root, status='completed' if terminal else 'needs_review',
-                        inputs=inputs, writes=[OUTPUT] if terminal else [],
-                        prompt=task.prompt, write_contents={OUTPUT: content} if terminal else {},
+                        inputs=inputs, writes=[target_rel] if terminal else [],
+                        prompt=task.prompt, write_contents={target_rel: content} if terminal else {},
                         extra={'reviews': reviews, 'delivery': delivery, 'task_signature': RETAIL,
-                               'role_decision': base.get('role_decision')})
+                               'role_decision': base.get('role_decision'),
+                               'output_path': target_rel, 'logical_path': OUTPUT,
+                               'inputs_sha256': inputs_sha256,
+                               'request_id': base.get('request_id', ''),
+                               'delivery_id': base.get('delivery_id', ''),
+                               'task_id': task.id})
         task_event('workflow_completed' if terminal else 'workflow_partial', summary)
         decision_counts = Counter(item.get('decision') for item in reviews)
         lines = []
@@ -3656,14 +3996,20 @@ class Workbench:
         lines.append('流程 %s v%s（%s）· 规则 %s/%s。' % (
             frozen['name'], frozen['version'], frozen['sha256'][:12],
             RULES_VERSION, rules_digest(rules)[:12]))
+        lines.append('产物路径：%s。' % target_rel)
         lines.append('逐项请求 %d 条：退款 %d · 换货 %d · 暂缓 %d · 拒绝 %d。' % (
             len(reviews), decision_counts.get('refund', 0), decision_counts.get('exchange', 0),
             decision_counts.get('hold', 0), decision_counts.get('reject', 0)))
         if escalation is not None:
-            lines.append('已按需升级 DeepSeek：%s。' % (
+            esc_call = next((stage for stage in calls
+                             if stage.get('stage') == 'retail_escalate' or stage.get('role') == 'teacher'), {})
+            lines.append('接管记录：角色=%s，模型=%s，阶段=%s，原因=%s。' % (
+                esc_call.get('role') or 'teacher',
+                esc_call.get('model') or esc_call.get('requested_model') or '未报告',
+                esc_call.get('stage') or escalation.get('stage') or 'retail_extract',
                 escalation.get('fallback_reason') or '主模型回复不可用'))
         else:
-            lines.append('未升级：主模型提取通过，程序完成业务判定。')
+            lines.append('未观察到接管：按实际调用记录展示 Teacher/Student，宿主完成业务判定。')
         names = {}
         for stage in calls:
             model = stage.get('model') or ''
@@ -3678,8 +4024,10 @@ class Workbench:
         if summary['input_tokens'] is not None:
             lines.append('Token：%d 输入 / %d 输出。' % (
                 summary['input_tokens'], summary['output_tokens']))
-        if write_status == 'conflict':
-            lines.append('现有草案与计划内容不一致，已保留现有文件且未覆盖；请核对后重新运行。')
+        if guard['reason']:
+            lines.append('写入已终止：%s；未覆盖任何现有文件。' % guard['reason'])
+        elif write_status == 'conflict':
+            lines.append('现有草案与计划内容不一致，已保留现有文件且未覆盖；请核对后新建批次（更换输出父目录）另存。')
         elif not terminal:
             lines.append('草案未写入：%s。' % write_status)
         return '\n'.join(lines), ('completed' if terminal else 'failed')
@@ -4463,7 +4811,7 @@ def make_server(workbench, port=8765, workspace_manager=None):
                     return self.reply(200, row['data'], row['mime'])
                 raise RequestError("页面不存在。", 404)
             except RequestError as exc:
-                self.reply(exc.status, {"error": str(exc)})
+                self.reply(exc.status, {"error": str(exc), **getattr(exc, 'payload', {})})
             except (ValueError, OSError, KeyError, sqlite3.Error) as exc:
                 self.reply(400, {'error': str(redact_artifact(str(exc)))})
             except (BrokenPipeError, ConnectionResetError):
@@ -4583,7 +4931,7 @@ def make_server(workbench, port=8765, workspace_manager=None):
                     return self.reply(200, workbench.approve(parts[2], parts[4], data.get("allowed")))
                 raise RequestError("接口不存在。", 404)
             except RequestError as exc:
-                self.reply(exc.status, {"error": str(exc)})
+                self.reply(exc.status, {"error": str(exc), **getattr(exc, 'payload', {})})
             except (ValueError, UnicodeDecodeError):
                 self.reply(400, {"error": "请求格式不正确。"})
             except (OSError, KeyError, sqlite3.Error) as exc:

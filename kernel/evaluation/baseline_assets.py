@@ -17,14 +17,23 @@ def verify_baseline_assets():
     assert digest(ARCHIVE)==ARCHIVE_SHA,'Original baseline evidence archive changed'
     freeze=json.loads((BASELINE/'freeze.json').read_text(encoding='utf-8'))
     drift=[]
+    historical_drift=[]
     with zipfile.ZipFile(ARCHIVE) as archive:
         for relative,expected in freeze['hashes'].items():
             assert hashlib.sha256(archive.read(relative)).hexdigest()==expected,relative
-            current=ROOT/relative
+            # The historical archive keeps its original pico/* paths; the current
+            # runtime lives under kernel/* after the module migration. Compare each
+            # archived runtime file with its current-layout counterpart without
+            # rewriting the frozen archive or its recorded digests.
+            current_relative=(relative.replace('pico/','kernel/',1)
+                              if relative.startswith('pico/') else relative)
+            current=ROOT/current_relative
             if relative.startswith('benchmarks/repair_suite_v1/') or relative=='scripts/repair_external_verifier.py':
                 assert digest(current)==expected,relative
             elif not current.exists() or digest(current)!=expected:
-                drift.append(relative)
+                historical_drift.append(relative)
+                if current_relative not in drift:
+                    drift.append(current_relative)
     return {'freeze_sha256':FREEZE_SHA,'baseline_archive_sha256':ARCHIVE_SHA,
             'original_runtime_verified_in_archive':True,'current_runtime_matches_v1':not drift,
-            'upgraded_runtime_paths':drift}
+            'upgraded_runtime_paths':drift,'historical_runtime_paths':historical_drift}

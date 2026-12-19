@@ -81,7 +81,7 @@ def main(argv=None) -> int:
         print(json.dumps({"error": "no API key found in environment"}, ensure_ascii=False))
         return 2
 
-    from pico.providers.clients import OpenAICompatibleModelClient
+    from kernel.providers.clients import OpenAICompatibleModelClient
     client = OpenAICompatibleModelClient(
         model, base_url, api_key, args.temperature, timeout=300, api_format=args.api_format,
     )
@@ -92,16 +92,16 @@ def main(argv=None) -> int:
     workspace_root = Path(args.workspace) if args.workspace else Path("tmp/omicsbench_smoke_ws")
     workspace_root.mkdir(parents=True, exist_ok=True)
 
-    from pico import EnvironmentProfile, Pico, SessionStore, WorkspaceContext
+    from kernel import EnvironmentProfile, Kernel, SessionStore, WorkspaceContext
     profile = EnvironmentProfile(
         name="omicsbench",
         role="You are a computational biologist operating in a containerized bioinformatics environment.",
         instructions=("Write graded answers to /workspace/answers/ as strict JSON.",),
     )
-    agent = Pico(
+    agent = Kernel(
         client,
         WorkspaceContext.build(workspace_root),
-        SessionStore(workspace_root / ".pico/sessions"),
+        SessionStore(workspace_root / ".kernel/sessions"),
         environment=profile,
         wire_protocol="text",
         approval_policy="auto",

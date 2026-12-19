@@ -33,3 +33,15 @@ class RetailDemoClient:
             items = DEMO_ITEMS if '554495' in prompt else NEW_ITEMS
             return json.dumps({'items': items}, ensure_ascii=False)
         return 'invalid extraction'
+
+    def chat(self, prompt, max_new_tokens=1024, **kwargs):
+        """Chat-completions style entry used by the adaptive routing path."""
+        text = self.complete(prompt, max_new_tokens)
+        return text, dict(self.last_completion_metadata)
+
+    def chat_messages(self, messages, max_new_tokens, *, tools=None, tool_choice='auto'):
+        """Multi-turn entry used by adaptive/native retry paths; stays fully offline."""
+        prompt = '\n'.join(str(item.get('content') or '') for item in (messages or []))
+        text = self.complete(prompt, max_new_tokens)
+        meta = dict(self.last_completion_metadata)
+        return {'role': 'assistant', 'content': text}, meta
