@@ -42,14 +42,44 @@ def test_smoke_success_has_independent_acceptance_and_budget(tmp_path):
         assert details['calls']['escalation']['used'] is False
         assert report['request_budget']['used'] <= 10
         assert report['request_budget']['blocked_attempts'] == 0
+        assert report['request_budget']['client_retry_control']['internal_transport_retries_disabled'] is True
         assert len(mock.requests) == report['request_budget']['used']
         assert report['task_status'] == 'completed'
+        identity = report['identity']
+        assert identity['identity_verified'] is True
+        assert identity['teacher']['verified'] is True
+        assert [s['stage'] for s in identity['teacher']['stages']] == ['retail_demo', 'learn', 'retail_replay']
+        assert identity['student_replay']['verified'] is True
+        assert identity['student_replay']['calls']
+        assert identity['final_business']['verified'] is True
         output = json.loads((ws / report['output_path']).read_text(encoding='utf-8'))['reviews']
         assert output['M1#A']['refund_pence'] == 200
         assert (ws / 'p1_smoke_report.json').is_file()
         # expected answers stay in the script, never sent as model instructions
         expected_text = json.dumps(p1_real_smoke.expected_reviews(), ensure_ascii=False)
         assert all(expected_text not in item['content'] for item in mock.requests)
+    finally:
+        mock.close()
+
+
+def test_smoke_cli_success_exit_zero_writes_report(tmp_path, capsys):
+    mock = tp.FlexMock()
+    try:
+        pool = tp._pool(tmp_path, mock.base_url, mock.base_url)
+        ws = tmp_path / 'ws_cli_ok'
+        report_path = tmp_path / 'report_cli_ok.json'
+        code = p1_real_smoke.main([
+            '--workspace', str(ws), '--models', str(pool),
+            '--report', str(report_path), '--confirm-real-calls',
+        ])
+        assert code == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload['ok'] is True and payload['acceptance']['passed'] is True
+        assert payload['identity']['identity_verified'] is True
+        assert report_path.is_file()
+        saved = json.loads(report_path.read_text(encoding='utf-8'))
+        assert saved['ok'] is True and saved['reasons'] == []
+        assert (ws / saved['output_path']).is_file()
     finally:
         mock.close()
 
@@ -146,7 +176,12 @@ def test_acceptance_checks_reject_missing_identity_write_failure(tmp_path):
     finished = {'id': 'task1', 'status': 'completed', 'workflow_summary': summary}
     taught = {'acceptance': {'passed': True},
               'student_replay': {'summary': {'passed': True}, 'binding': binding},
-              'student_binding': binding}
+              'student_binding': binding,
+              'roles': {'teacher': 'wire-teacher'},
+              'calls': [{'stage': stage, 'status': 'completed',
+                         'requested_model': 'wire-teacher', 'response_model': 'wire-teacher',
+                         'duration_ms': 1, 'input_tokens': 10, 'output_tokens': 5}
+                        for stage in ('retail_demo', 'learn', 'retail_replay')]}
     published = {'workflow': {'name': 'wf', 'version': 1, 'sha256': 'sha'}}
     # frozen workflow must exist for the positive baseline check
     from kernel.repeatable import WorkflowStore
@@ -184,6 +219,52 @@ def test_acceptance_checks_reject_missing_identity_write_failure(tmp_path):
     (ws / out_rel).write_text(json.dumps({'reviews': p1_real_smoke.expected_reviews()}), encoding='utf-8')
     issues, _ = p1_real_smoke._acceptance_checks(finished, taught, published, ws, 'deliveries')
     assert 'unexpected_takeover' in issues
+    summary['escalation'] = {'used': False, 'reason': ''}
+    summary['counts']['teacher_calls'] = 0
+    # response model missing / empty / mismatched on final business call
+    for bad_response, expected_code in ((None, 'response_model_missing'),
+                                        ('', 'response_model_missing'),
+                                        ('unexpected-test-model', 'response_model_mismatch')):
+        summary['calls'][0]['response_model'] = bad_response
+        issues, details = p1_real_smoke._acceptance_checks(finished, taught, published, ws, 'deliveries')
+        assert expected_code in issues, (bad_response, issues)
+        assert details['identity']['final_business']['verified'] is False
+    summary['calls'][0]['response_model'] = 'wire-s1'
+    # teacher stage missing and teacher response ID mismatch are reported separately
+    broken_taught = dict(taught)
+    broken_taught['calls'] = [dict(call) for call in taught['calls'][:2]]
+    issues, details = p1_real_smoke._acceptance_checks(finished, broken_taught, published, ws, 'deliveries')
+    assert 'teacher_stage_missing:retail_replay' in issues
+    assert details['identity']['teacher']['missing_stages'] == ['retail_replay']
+    bad_teacher = dict(taught)
+    bad_teacher['calls'] = [dict(call) for call in taught['calls']]
+    bad_teacher['calls'][0]['response_model'] = 'unexpected-teacher-response'
+    issues, details = p1_real_smoke._acceptance_checks(finished, bad_teacher, published, ws, 'deliveries')
+    assert 'teacher_response_model_mismatch:retail_demo' in issues
+    assert details['identity']['teacher']['missing_response_ids'] == []
+    assert 'retail_demo' in details['identity']['teacher']['mismatches']
+    # deliverable JSON shape: empty object, missing reviews, null, list, invalid JSON, empty reviews
+    samples = [
+        ({}, 'output_missing_reviews'),
+        ({'reviews': None}, 'output_invalid_reviews_type'),
+        ({'reviews': []}, 'output_invalid_reviews_type'),
+        ({'reviews': {}}, 'business_mismatch:record_ids'),
+        ({'reviews': {'M1#A': {**p1_real_smoke.expected_reviews()['M1#A'], 'refund_pence': 100},
+                      'M2#B': p1_real_smoke.expected_reviews()['M2#B']}}, 'business_mismatch:M1#A.refund_pence'),
+    ]
+    for body, expected_code in samples:
+        (ws / out_rel).write_text(json.dumps(body), encoding='utf-8')
+        issues, details = p1_real_smoke._acceptance_checks(finished, taught, published, ws, 'deliveries')
+        assert expected_code in issues, (body, issues)
+        assert details['deliverable']['output_valid'] is False
+    for raw, expected_code in (('[]', 'output_not_object'), (None, 'output_invalid_json'),
+                               ('null', 'output_not_object')):
+        if raw is None:
+            (ws / out_rel).write_text('{not json', encoding='utf-8')
+        else:
+            (ws / out_rel).write_text(raw, encoding='utf-8')
+        issues, _ = p1_real_smoke._acceptance_checks(finished, taught, published, ws, 'deliveries')
+        assert expected_code in issues, (raw, issues)
 
 
 def test_smoke_budget_cap_existing_baseline_and_workspace_refusal(tmp_path):

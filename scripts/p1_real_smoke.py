@@ -52,12 +52,30 @@ class ModelBudget:
         self.used = 0
         self.blocked = 0
         self.calls = []
+        self.retry_controlled = []
+        self.uncontrolled_retry_models = []
 
     def before_request(self):
+        if self.uncontrolled_retry_models:
+            self.blocked += 1
+            raise ModelBudgetExceeded('client_internal_retry_not_controllable')
         if self.used >= self.limit:
             self.blocked += 1
             raise ModelBudgetExceeded('model_request_budget_exceeded: limit %d reached' % self.limit)
         self.used += 1
+
+    def record_call(self, *, role, registry_id, requested_model, response_model,
+                    duration_ms, input_tokens=None, output_tokens=None, error=''):
+        self.calls.append({
+            'role': str(role or ''),
+            'registry_id': str(registry_id or ''),
+            'requested_model': str(requested_model or ''),
+            'response_model': str(response_model or ''),
+            'duration_ms': int(duration_ms or 0),
+            'input_tokens': input_tokens if isinstance(input_tokens, int) else None,
+            'output_tokens': output_tokens if isinstance(output_tokens, int) else None,
+            **({'error': error} if error else {}),
+        })
 
     @property
     def remaining(self):
@@ -65,38 +83,64 @@ class ModelBudget:
 
     def as_dict(self):
         return {'limit': self.limit, 'used': self.used, 'blocked_attempts': self.blocked,
-                'remaining': self.remaining}
+                'remaining': self.remaining,
+                'client_retry_control': {
+                    'internal_transport_retries_disabled': bool(self.retry_controlled),
+                    'controlled_client_classes': sorted(set(self.retry_controlled)),
+                    'uncontrolled_client_classes': sorted(set(self.uncontrolled_retry_models)),
+                }}
 
 
 class BudgetedClient:
     """Count every model client request before delegating to the real client."""
 
-    def __init__(self, inner, budget):
+    def __init__(self, inner, budget, role='', registry_id=''):
         object.__setattr__(self, '_inner', inner)
         object.__setattr__(self, '_budget', budget)
+        object.__setattr__(self, '_role', str(role or ''))
+        object.__setattr__(self, '_registry_id', str(registry_id or ''))
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
 
     def __setattr__(self, name, value):
-        if name in {'_inner', '_budget'}:
+        if name in {'_inner', '_budget', '_role', '_registry_id'}:
             object.__setattr__(self, name, value)
         else:
             setattr(self._inner, name, value)
 
-    def complete(self, *args, **kwargs):
+    def _call(self, method, *args, **kwargs):
         self._budget.before_request()
-        return self._inner.complete(*args, **kwargs)
+        started = time.monotonic()
+        try:
+            result = getattr(self._inner, method)(*args, **kwargs)
+        except Exception as exc:
+            self._budget.record_call(role=self._role, registry_id=self._registry_id,
+                                     requested_model=str(getattr(self._inner, 'model', '') or ''),
+                                     response_model='', duration_ms=int((time.monotonic() - started) * 1000),
+                                     error=type(exc).__name__)
+            raise
+        metadata = getattr(self._inner, 'last_completion_metadata', None) or {}
+        self._budget.record_call(
+            role=self._role, registry_id=self._registry_id,
+            requested_model=str(getattr(self._inner, 'model', '') or ''),
+            response_model=str(metadata.get('response_model') or ''),
+            duration_ms=int((time.monotonic() - started) * 1000),
+            input_tokens=metadata.get('input_tokens'),
+            output_tokens=metadata.get('output_tokens'),
+        )
+        return result
+
+    def complete(self, *args, **kwargs):
+        return self._call('complete', *args, **kwargs)
 
     def chat_messages(self, *args, **kwargs):
-        self._budget.before_request()
-        return self._inner.chat_messages(*args, **kwargs)
+        return self._call('chat_messages', *args, **kwargs)
 
     def chat(self, *args, **kwargs):
-        self._budget.before_request()
         if hasattr(self._inner, 'chat'):
-            return self._inner.chat(*args, **kwargs)
-        return self._inner.complete(*args, **kwargs)
+            return self._call('chat', *args, **kwargs)
+        return self._call('complete', *args, **kwargs)
 
 
 @contextlib.contextmanager
@@ -106,7 +150,21 @@ def _budget_guard(limit):
     original = resolution.build_client_for_deployment
 
     def wrapped(*args, **kwargs):
-        return BudgetedClient(original(*args, **kwargs), budget)
+        client = original(*args, **kwargs)
+        rid_arg = args[1] if len(args) > 1 else kwargs.get('registry_id_or_view')
+        role_arg = args[2] if len(args) > 2 else kwargs.get('role', '')
+        if isinstance(rid_arg, dict):
+            rid = rid_arg.get('selected') or rid_arg.get('registry_id') or ''
+        else:
+            rid = rid_arg or ''
+        class_name = type(client).__name__
+        if hasattr(client, 'max_transport_attempts'):
+            client.max_transport_attempts = 1
+            budget.retry_controlled.append(class_name)
+        elif class_name == 'AnthropicCompatibleModelClient':
+            # This client hardcodes three transport attempts and has no switch.
+            budget.uncontrolled_retry_models.append(class_name)
+        return BudgetedClient(client, budget, role=role_arg, registry_id=rid)
 
     resolution.build_client_for_deployment = wrapped
     try:
@@ -193,6 +251,11 @@ def _requires_budget(budget, needed, stage, report):
         raise SmokeFailure(reasons, report)
 
 
+def _add_issue(issues, code):
+    if code not in issues:
+        issues.append(code)
+
+
 def _acceptance_checks(finished, taught, published, workspace, output_parent):
     """Independent business, workflow, deployment and call-source verification."""
     issues = []
@@ -265,56 +328,136 @@ def _acceptance_checks(finished, taught, published, workspace, output_parent):
                         for call in model_calls],
     }
     if counts.get('simulated_responses', 0) != 0:
-        issues.append('simulated_call_recorded')
+        _add_issue(issues, 'simulated_call_recorded')
     if counts.get('model_calls', 0) < 1 or counts.get('student_calls', 0) < 1:
-        issues.append('missing_student_model_call')
+        _add_issue(issues, 'missing_student_model_call')
     if counts.get('teacher_calls', 0) != 0 or counts.get('reviewer_calls', 0) != 0:
-        issues.append('unexpected_takeover')
+        _add_issue(issues, 'unexpected_takeover')
     if escalation.get('used') is True or counts.get('escalations', 0) != 0:
-        issues.append('unexpected_takeover')
+        _add_issue(issues, 'unexpected_takeover')
     if not calls:
-        issues.append('missing_call_records')
+        _add_issue(issues, 'missing_call_records')
     if not model_calls:
-        issues.append('call_source_not_real_model')
+        _add_issue(issues, 'call_source_not_real_model')
+    final_identity = {'expected_model': smodel, 'calls': details['calls']['model_calls'],
+                      'missing_response_ids': [], 'mismatches': [], 'verified': False}
     for call in model_calls:
         role = str(call.get('role') or '')
-        model = str(call.get('requested_model') or call.get('model') or '')
-        if role in {'worker', 'student'} and model != smodel:
-            issues.append('call_model_mismatch')
-            break
-        if role in {'teacher', 'reviewer'}:
-            issues.append('unexpected_takeover')
-            break
+        requested = str(call.get('requested_model') or call.get('model') or '')
+        response = str(call.get('response_model') or '')
+        stage = str(call.get('stage') or role or 'call')
+        if role in {'worker', 'student'}:
+            if not requested:
+                _add_issue(issues, 'call_request_model_missing')
+                final_identity['mismatches'].append(stage)
+            elif requested != smodel:
+                _add_issue(issues, 'call_request_model_mismatch')
+                final_identity['mismatches'].append(stage)
+            if not response:
+                final_identity['missing_response_ids'].append(stage)
+                _add_issue(issues, 'response_model_missing')
+            elif response != requested or response != smodel:
+                final_identity['mismatches'].append(stage)
+                _add_issue(issues, 'response_model_mismatch')
+        elif role in {'teacher', 'reviewer'}:
+            _add_issue(issues, 'unexpected_takeover')
+        else:
+            _add_issue(issues, 'call_role_mismatch')
+    final_identity['verified'] = bool(
+        model_calls and not final_identity['missing_response_ids'] and not final_identity['mismatches']
+        and all(str(call.get('role') or '') in {'worker', 'student'} for call in model_calls))
+
+    # teacher three-stage identity from existing teach calls (no extra model calls)
+    teacher_calls = taught.get('calls') or []
+    teacher_stages = []
+    for call in teacher_calls:
+        if isinstance(call, dict):
+            teacher_stages.append({key: call.get(key) for key in (
+                'stage', 'status', 'requested_model', 'response_model',
+                'duration_ms', 'input_tokens', 'output_tokens')})
+    expected_teacher = ''
+    roles_info = taught.get('roles')
+    if isinstance(roles_info, dict):
+        expected_teacher = str(roles_info.get('teacher') or '')
+    if not expected_teacher:
+        teacher_dec = (((taught.get('role_decision') or {}).get('decisions') or {}).get('teacher') or {})
+        expected_teacher = str((teacher_dec.get('selected_meta') or {}).get('model_id') or '')
+    teacher_identity = {
+        'expected_model': expected_teacher, 'stages': teacher_stages,
+        'missing_stages': [], 'missing_response_ids': [], 'mismatches': [], 'verified': False,
+    }
+    by_stage = {str(item.get('stage') or ''): item for item in teacher_stages}
+    for stage in ('retail_demo', 'learn', 'retail_replay'):
+        record = by_stage.get(stage)
+        if record is None:
+            teacher_identity['missing_stages'].append(stage)
+            _add_issue(issues, 'teacher_stage_missing:' + stage)
+            continue
+        requested = str(record.get('requested_model') or '')
+        response = str(record.get('response_model') or '')
+        if not requested:
+            teacher_identity['mismatches'].append(stage)
+            _add_issue(issues, 'teacher_request_model_missing:' + stage)
+        elif expected_teacher and requested != expected_teacher:
+            teacher_identity['mismatches'].append(stage)
+            _add_issue(issues, 'teacher_request_model_mismatch:' + stage)
+        if not response:
+            teacher_identity['missing_response_ids'].append(stage)
+            _add_issue(issues, 'teacher_response_model_missing:' + stage)
+        elif (requested and response != requested) or (expected_teacher and response != expected_teacher):
+            teacher_identity['mismatches'].append(stage)
+            _add_issue(issues, 'teacher_response_model_mismatch:' + stage)
+    teacher_identity['verified'] = bool(
+        not teacher_identity['missing_stages'] and not teacher_identity['missing_response_ids']
+        and not teacher_identity['mismatches'])
+    details['identity'] = {'teacher': teacher_identity, 'final_business': final_identity}
 
     # 3. write delivery and actual on-disk deliverable
     delivery = summary.get('delivery') or {}
     out_rel = str(summary.get('output_path') or '')
-    details['deliverable'] = {'output_path': out_rel, 'delivery': delivery}
+    details['deliverable'] = {'output_path': out_rel, 'delivery': delivery, 'output_valid': False}
     if delivery.get('written') != 1 or delivery.get('conflicts', 0) != 0 or \
             delivery.get('rejected', 0) != 0 or delivery.get('failed', 0) != 0:
-        issues.append('write_delivery_failed')
+        _add_issue(issues, 'write_delivery_failed')
     if not out_rel:
-        issues.append('missing_output_path')
+        _add_issue(issues, 'missing_output_path')
     else:
         rel_path = Path(out_rel)
         if rel_path.is_absolute() or '..' in rel_path.parts or rel_path.parts[:1] != (output_parent,):
-            issues.append('output_path_outside_expected_parent')
+            _add_issue(issues, 'output_path_outside_expected_parent')
         target = workspace / rel_path
         if target.is_symlink() or not target.is_file():
-            issues.append('output_file_missing')
+            _add_issue(issues, 'output_file_missing')
         else:
-            raw = target.read_bytes()
-            details['deliverable']['sha256'] = hashlib.sha256(raw).hexdigest()
             try:
-                actual = json.loads(raw.decode('utf-8')).get('reviews')
-            except (ValueError, UnicodeError):
-                issues.append('output_invalid_json')
-                actual = None
-            if actual is not None:
-                differences = _review_differences(actual, expected_reviews())
-                details['deliverable']['differences'] = differences
-                if differences:
-                    issues.extend('business_mismatch:' + item for item in differences)
+                raw = target.read_bytes()
+            except OSError:
+                raw = None
+                _add_issue(issues, 'output_file_unreadable')
+            if raw is not None:
+                details['deliverable']['sha256'] = hashlib.sha256(raw).hexdigest()
+                parsed_ok = False
+                try:
+                    parsed = json.loads(raw.decode('utf-8'))
+                    parsed_ok = True
+                except (ValueError, UnicodeError):
+                    _add_issue(issues, 'output_invalid_json')
+                    parsed = None
+                if parsed_ok:
+                    if not isinstance(parsed, dict):
+                        _add_issue(issues, 'output_not_object')
+                    elif 'reviews' not in parsed:
+                        _add_issue(issues, 'output_missing_reviews')
+                    else:
+                        actual = parsed.get('reviews')
+                        if not isinstance(actual, dict):
+                            _add_issue(issues, 'output_invalid_reviews_type')
+                        else:
+                            differences = _review_differences(actual, expected_reviews())
+                            details['deliverable']['differences'] = differences
+                            for item in differences:
+                                _add_issue(issues, 'business_mismatch:' + item)
+                            details['deliverable']['output_valid'] = not differences
     return issues, details
 
 
@@ -355,6 +498,7 @@ def run(workspace: Path, models_path: Path, output_parent: str = 'deliveries', *
         'mode': report['workspace_mode'],
         'auto_approval_scope': 'public_synthetic_test_workspace_only',
     }
+    replay_budget_calls = []
     with _budget_guard(request_limit) as budget:
         try:
             inputs_dir.mkdir(parents=True)
@@ -390,6 +534,10 @@ def run(workspace: Path, models_path: Path, output_parent: str = 'deliveries', *
                     'development_replay', 'insufficient_evidence', 'verdict_text')},
                 'student_binding': taught.get('student_binding'),
                 'candidate_id': (taught.get('candidate') or {}).get('id'),
+                'teacher_calls': [{key: call.get(key) for key in (
+                    'stage', 'status', 'requested_model', 'response_model',
+                    'duration_ms', 'input_tokens', 'output_tokens')}
+                    for call in (taught.get('calls') or []) if isinstance(call, dict)],
             }
             if budget.blocked:
                 raise ModelBudgetExceeded('model_request_budget_exceeded during teach')
@@ -406,6 +554,8 @@ def run(workspace: Path, models_path: Path, output_parent: str = 'deliveries', *
             report['stages']['publish'] = {
                 'workflow': {'name': workflow['name'], 'version': workflow['version'],
                              'sha256': workflow['sha256']}}
+            replay_budget_calls = [dict(call) for call in budget.calls
+                                   if call.get('role') == 'student']
             _requires_budget(budget, 1, 'execute', report)
             request_id = 'p1-smoke-%d' % int(time.time() * 1000)
             view = app.submit({
@@ -446,6 +596,37 @@ def run(workspace: Path, models_path: Path, output_parent: str = 'deliveries', *
             report['request_budget'] = budget.as_dict()
     issues, details = _acceptance_checks(finished, taught, published, workspace, output_parent)
     summary_out = finished.get('workflow_summary') or {}
+    binding = taught.get('student_binding') or {}
+    smodel = str(binding.get('student_model') or '')
+    replay_info = {'expected_model': smodel, 'calls': list(replay_budget_calls),
+                   'missing_response_ids': [], 'mismatches': [], 'verified': False}
+    for index, call in enumerate(replay_budget_calls):
+        requested = str(call.get('requested_model') or '')
+        response = str(call.get('response_model') or '')
+        if requested != smodel:
+            replay_info['mismatches'].append('call_%d_request' % (index + 1))
+            _add_issue(issues, 'student_replay_request_model_mismatch')
+        if not response:
+            replay_info['missing_response_ids'].append('call_%d' % (index + 1))
+            _add_issue(issues, 'student_replay_response_model_missing')
+        elif response != smodel or response != requested:
+            replay_info['mismatches'].append('call_%d_response' % (index + 1))
+            _add_issue(issues, 'student_replay_response_model_mismatch')
+    replay_info['verified'] = bool(replay_budget_calls and not replay_info['missing_response_ids']
+                                   and not replay_info['mismatches'])
+    if not replay_budget_calls:
+        _add_issue(issues, 'student_replay_calls_missing')
+    identity = details.setdefault('identity', {})
+    identity['student_replay'] = replay_info
+    identity['identity_verified'] = bool(
+        (identity.get('teacher') or {}).get('verified')
+        and (identity.get('final_business') or {}).get('verified')
+        and replay_info['verified'])
+    identity['verification_note'] = (
+        'verified: recorded requested and response model IDs matched expected deployments'
+        if identity['identity_verified'] else
+        'not_verified: missing or mismatched response IDs; see components')
+    report['identity'] = identity
     report.update({
         'task_id': finished.get('id'),
         'task_status': finished.get('status'),
@@ -453,7 +634,7 @@ def run(workspace: Path, models_path: Path, output_parent: str = 'deliveries', *
         'delivery': summary_out.get('delivery'),
         'counts': summary_out.get('counts'),
         'escalation': summary_out.get('escalation'),
-        'model_source': taught.get('student_binding'),
+        'model_source': binding,
     })
     report['acceptance'] = {'passed': not issues, 'details': details}
     if issues:
