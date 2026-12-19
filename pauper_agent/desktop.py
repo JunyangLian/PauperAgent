@@ -54,13 +54,33 @@ def runtime_path():
 
 def write_runtime(**values):
     path = runtime_path()
-    path.write_text(json.dumps({'pid': os.getpid(), 'updated_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
-                                **values}, ensure_ascii=False, indent=2), encoding='utf-8')
+    payload = json.dumps({'pid': os.getpid(), 'updated_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
+                          **values}, ensure_ascii=False, indent=2)
+    temp = path.with_suffix('.json.tmp')
+    try:
+        temp.write_text(payload, encoding='utf-8')
+        os.replace(temp, path)
+    except OSError:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        path.write_text(payload, encoding='utf-8')
 
 
 def clear_runtime():
+    """Remove runtime.json only when it belongs to this process."""
+    path = runtime_path()
     try:
-        runtime_path().unlink()
+        current = json.loads(path.read_text(encoding='utf-8'))
+    except OSError:
+        return
+    except ValueError:
+        return
+    if not isinstance(current, dict) or current.get('pid') != os.getpid():
+        return
+    try:
+        path.unlink()
     except OSError:
         pass
 
@@ -173,10 +193,17 @@ def _show_error(title, text):
         logging.exception('could not show error dialog')
 
 
-def _open_workbench(url):
+def _open_workbench(url, on_closed=None):
     import webview
-    webview.create_window(DISPLAY_NAME, url, width=1280, height=840,
-                          min_size=(960, 640), background_color='#f9f9f9')
+    window = webview.create_window(DISPLAY_NAME, url, width=1280, height=840,
+                                   min_size=(960, 640), background_color='#f9f9f9')
+    if on_closed is not None and hasattr(window, 'events') and hasattr(window.events, 'closed'):
+        def _closed():
+            try:
+                on_closed()
+            except Exception:  # noqa: BLE001 - cleanup must not raise through the UI event
+                logging.exception('window close cleanup failed')
+        window.events.closed += _closed
     webview.start()
 
 
@@ -198,14 +225,29 @@ def _run_app_window(workspace, preferred, retail_demo=False):
     write_runtime(mode='offline_demo' if retail_demo else 'workspace', url=url, port=server.server_port,
                   workspace=str(app.root))
     logging.info('started url=%s workspace=%s', url, app.root)
-    try:
-        _open_workbench(url)
-    finally:
-        server.shutdown()
-        server.server_close()
+    shutdown_state = {'done': False, 'lock': threading.Lock()}
+
+    def _shutdown():
+        with shutdown_state['lock']:
+            if shutdown_state['done']:
+                return
+            shutdown_state['done'] = True
+        try:
+            server.shutdown()
+        except Exception:  # noqa: BLE001 - release resources best-effort
+            logging.exception('server shutdown failed')
+        try:
+            server.server_close()
+        except Exception:  # noqa: BLE001
+            pass
         thread.join(timeout=5)
         clear_runtime()
         logging.info('window closed; service stopped; port released')
+
+    try:
+        _open_workbench(url, on_closed=_shutdown)
+    finally:
+        _shutdown()
     return 0
 
 

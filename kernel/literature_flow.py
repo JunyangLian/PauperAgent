@@ -84,13 +84,23 @@ def compile_literature_flow(spec):
             or len(set(stops)) != len(stops)):
         raise LiteratureFlowError('stop_conditions must list supported stop conditions')
     samples = raw.get('samples') or {}
-    if not isinstance(samples, dict) or set(samples) - {'example_sha256', 'verification_sha256'}:
-        raise LiteratureFlowError('samples must contain example_sha256/verification_sha256')
+    if not isinstance(samples, dict) or set(samples) - {
+            'example_sha256', 'verification_sha256', 'independent', 'verification_status'}:
+        raise LiteratureFlowError('samples supports example_sha256/verification_sha256/independent/verification_status')
     clean_samples = {}
     for key, value in samples.items():
-        if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{64}', value):
-            raise LiteratureFlowError('samples.%s must be a sha256 digest' % key)
-        clean_samples[key] = value
+        if key in {'example_sha256', 'verification_sha256'}:
+            if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{64}', value):
+                raise LiteratureFlowError('samples.%s must be a sha256 digest' % key)
+            clean_samples[key] = value
+        elif key == 'independent':
+            if type(value) is not bool:
+                raise LiteratureFlowError('samples.independent must be a boolean')
+            clean_samples[key] = value
+        else:
+            if not isinstance(value, str) or not value.strip() or len(value) > 80:
+                raise LiteratureFlowError('samples.verification_status must be a short string')
+            clean_samples[key] = value
     return {
         'kind': FAMILY, 'version': 1,
         'config': {
@@ -127,9 +137,31 @@ def _allowed_files(names):
     return allowed, unknown
 
 
+_INCLUDE_STRONG = re.compile(
+    r'\b(empirical|experiment(?:s|al)?|evaluat\w*|report(?:s|ed|ing)?|metric(?:s)?|'
+    r'f1|accuracy|precision|recall|dataset)\b', re.IGNORECASE)
+_INCLUDE_CONTRADICTION = re.compile(
+    r'(\b(?:is|are|was|were)\s+(?:only\s+|merely\s+|purely\s+|strictly\s+|just\s+)?(?:a\s+|an\s+)?'
+    r'(?:survey|review|position(?:\s+paper)?|conceptual(?:\s+paper)?)\b'
+    r'|\bsurvey\s+only\b'
+    r'|\bno\s+(?:empirical\s+)?experiments?\b'
+    r'|\bno\s+(?:empirical|experimental)\s+(?:evaluation|study|experiments?)\b'
+    r'|\bwithout\s+(?:any\s+)?(?:empirical\s+)?(?:experiments?|evaluation|experimental)\b'
+    r'|\bnot\s+(?:an?\s+)?(?:empirical|experimental)\b'
+    r'|\bnon[-\s]?empirical\b'
+    r'|\bno\s+(?:quantitative\s+)?(?:evaluation|experiments?)\s+'
+    r'(?:was|were|is|are)?\s*(?:conducted|performed|reported)?\b'
+    r'|\b(?:we|they|the\s+(?:author|paper|study|work)s?|it)\s+'
+    r'(?:did|do|does)\s+not\s+(?:conduct|perform|run|report|evaluate|include)\b'
+    r'|\b(?:did|do|does)\s+not\s+(?:conduct|perform|run|report|evaluate)\b'
+    r'|\bonly\s+(?:discusses|reviews|surveys|describes)\b)', re.IGNORECASE)
+
+
 def _evidence_for(reason, sentences):
+    """Return grounded supporting sentence IDs; never fabricate a first-sentence fallback."""
     keywords = {
-        'meets_criteria': ('real', 'ticket', 'macro', 'f1', 'accuracy', 'precision', 'recall', 'dataset', 'evaluat'),
+        'meets_criteria': ('real', 'ticket', 'macro', 'f1', 'accuracy', 'precision', 'recall',
+                           'dataset', 'evaluat', 'empirical', 'experiment', 'metric', 'report'),
         'duplicate_preprint': ('preprint', 'duplicate', 'earlier', 'extended version', 'same study', 'version'),
         'out_of_year_range': ('published', 'year', '20'),
         'background_mention_only': ('background', 'related work', 'mention', 'review', 'discuss'),
@@ -137,11 +169,31 @@ def _evidence_for(reason, sentences):
         'non_empirical': ('survey', 'position', 'conceptual', 'review', 'no empirical', 'discussion', 'not evaluat'),
         'insufficient_evidence': ('undisclosed', 'unclear', 'not report', 'metric', 'dataset', 'unknown'),
     }.get(reason, ())
-    chosen = [item['sid'] for item in sentences
-              if any(word in item['text'].lower() for word in keywords)]
-    if not chosen:
-        chosen = [sentences[0]['sid']]
-    return chosen[:2]
+    return [item['sid'] for item in sentences
+            if any(word in item['text'].lower() for word in keywords)][:2]
+
+
+def _classify(paper, min_year, max_year):
+    """Combine structured fields with text support; contradictions/weak text go to review."""
+    decision, reason = _decide(paper, min_year, max_year)
+    sentences = paper['sentences']
+    if decision == 'include':
+        contradictions = [item['sid'] for item in sentences
+                          if _INCLUDE_CONTRADICTION.search(item['text'])]
+        if contradictions:
+            return 'uncertain', 'insufficient_evidence', contradictions[:2], ['text_field_contradiction']
+        strong = [item['sid'] for item in sentences if _INCLUDE_STRONG.search(item['text'])]
+        if not strong:
+            evidence = _evidence_for(reason, sentences) or [sentences[0]['sid']]
+            return 'uncertain', 'insufficient_evidence', evidence[:2], ['missing_text_support']
+        evidence = [sid for sid in _evidence_for(reason, sentences) if sid in strong] or strong[:2]
+        return decision, reason, evidence[:2], []
+    evidence = _evidence_for(reason, sentences)
+    if not evidence:
+        if decision == 'uncertain':
+            return decision, reason, [sentences[0]['sid']], ['evidence_unverified']
+        return 'uncertain', 'insufficient_evidence', [sentences[0]['sid']], ['missing_text_support']
+    return decision, reason, evidence[:2], []
 
 
 def _validate_paper(record, file_name, index, issues):
@@ -257,7 +309,8 @@ def validate_literature_output(output, papers, min_year, max_year):
         if (not isinstance(item['evidence_sids'], list) or not item['evidence_sids']
                 or any(not isinstance(sid, str) or sid not in sids for sid in item['evidence_sids'])):
             raise LiteratureFlowError('evidence_sids must cite existing sentences for %s' % pid)
-        expected, expected_reason = _decide(by_id[pid], min_year, max_year)
+        expected, expected_reason, _expected_evidence, _flags = _classify(
+            by_id[pid], min_year, max_year)
         if (item['decision'], item['reason_code']) != (expected, expected_reason):
             raise LiteratureFlowError('decision does not match host rules for %s' % pid)
     if seen != set(by_id):
@@ -379,14 +432,19 @@ def execute_literature_flow(spec, inputs):
         return _stop('needs_review', 'invalid_input_schema', issues)
     decisions = []
     preview = []
+    review_flags = []
     counts = {}
     for paper in papers:
-        decision, reason = _decide(paper, merged['min_year'], merged['max_year'])
-        evidence = _evidence_for(reason, paper['sentences'])
+        decision, reason, evidence, flags = _classify(paper, merged['min_year'], merged['max_year'])
         row = {'paper_id': paper['paper_id'], 'decision': decision,
                'reason_code': reason, 'evidence_sids': evidence}
         decisions.append(row)
-        preview.append({**row, 'title': paper['title']})
+        preview_row = {**row, 'title': paper['title']}
+        if flags:
+            preview_row['evidence_status'] = flags[0]
+            review_flags.append({'paper_id': paper['paper_id'], 'flags': flags,
+                                 'decision': decision, 'reason_code': reason})
+        preview.append(preview_row)
         counts[decision] = counts.get(decision, 0) + 1
     output = {'decisions': decisions}
     validate_literature_output(output, papers, merged['min_year'], merged['max_year'])
@@ -395,12 +453,15 @@ def execute_literature_flow(spec, inputs):
         'status': 'completed', 'reason': '',
         'writes': {OUTPUT: content},
         'trace': [{'stage': 'validate', 'status': 'validated'},
-                  {'stage': 'decide', 'papers': len(papers), 'by_decision': counts},
+                  {'stage': 'decide', 'papers': len(papers), 'by_decision': counts,
+                   'review_flags': len(review_flags)},
                   {'stage': 'emit', 'path': OUTPUT, 'sha256': _sha256_json(output)}],
         'summary': {
             'template': FAMILY, 'papers': len(papers), 'by_decision': counts,
             'params': {'min_year': merged['min_year'], 'max_year': merged['max_year']},
             'protocol_version': version, 'preview': preview,
+            'review_flags': review_flags,
+            'executor': 'host_structured_fields',
             'output_sha256': _sha256_json(output),
         },
         'issues': [],

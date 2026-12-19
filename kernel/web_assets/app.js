@@ -1472,7 +1472,9 @@ function renderTemplatePanel(){
   const t=templates.find(x=>x.family===state.templateFamily)||templates[0];
   const card=node('div','repeat-run');
   card.append(node('strong','',`${t.title} · 输出 ${t.output} · 已冻结版本 ${(t.workflows||[]).length} 个`));
+  card.append(node('p','muted','执行者：'+(t.executor||'')));
   card.append(node('p','muted','支持输入：'+(t.inputs||[]).join('、')));
+  card.append(node('p','muted','需预填字段：'+(t.required_fields||'按模板契约')));
   card.append(node('p','muted','格式与限制：'+t.formats));
   card.append(node('p','muted','停机条件：'+(t.stop_conditions||[]).join('、')));
   card.append(templateParamFields(t.family));
@@ -1499,7 +1501,7 @@ function renderTemplateCreation(current){
   const templates=(state.config?.task_templates||[]).filter(x=>x.creation_supported);
   const card=node('div','repeat-hub-card');card.id='template-create-panel';
   card.append(node('h3','','从样例创建流程（最小入口）'));
-  card.append(node('p','muted','选择受支持模板，导入示例输入与目标 JSON，声明可变化字段与停机条件，再提供独立验证样例；服务端用同一宿主规则复算并比对目标 JSON，通过后冻结为新版本（沿用现有编译、校验与审批）。售后模板请使用上方教学与验收入口。'));
+  card.append(node('p','muted','选择受支持模板，导入示例输入与目标 JSON，声明可变化字段与停机条件，再提供独立验证样例；服务端用同一宿主规则复算并比对目标 JSON，通过后冻结为新版本（沿用现有编译、校验与审批）。当前入口做参数配置与目标比对，不训练新模型，也不代表跨领域模型教学收益；验证样例必须与示例在业务输入上有效不同（仅空白/键序/文件名/标签变化会被拒绝）。售后模板请使用上方教学与验收入口。'));
   if(!templates.length)return card;
   const family=state.templateCreateFamily||templates[0].family;
   const cf=templates.find(x=>x.family===family)||templates[0];

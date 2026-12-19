@@ -99,13 +99,23 @@ def compile_personal_ledger_flow(spec):
             or len(set(stops)) != len(stops)):
         raise PersonalLedgerError('stop_conditions must list supported stop conditions')
     samples = raw.get('samples') or {}
-    if not isinstance(samples, dict) or set(samples) - {'example_sha256', 'verification_sha256'}:
-        raise PersonalLedgerError('samples must contain example_sha256/verification_sha256')
+    if not isinstance(samples, dict) or set(samples) - {
+            'example_sha256', 'verification_sha256', 'independent', 'verification_status'}:
+        raise PersonalLedgerError('samples supports example_sha256/verification_sha256/independent/verification_status')
     clean_samples = {}
     for key, value in samples.items():
-        if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{64}', value):
-            raise PersonalLedgerError('samples.%s must be a sha256 digest' % key)
-        clean_samples[key] = value
+        if key in {'example_sha256', 'verification_sha256'}:
+            if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{64}', value):
+                raise PersonalLedgerError('samples.%s must be a sha256 digest' % key)
+            clean_samples[key] = value
+        elif key == 'independent':
+            if type(value) is not bool:
+                raise PersonalLedgerError('samples.independent must be a boolean')
+            clean_samples[key] = value
+        else:
+            if not isinstance(value, str) or not value.strip() or len(value) > 80:
+                raise PersonalLedgerError('samples.verification_status must be a short string')
+            clean_samples[key] = value
     return {
         'kind': FAMILY, 'version': 1,
         'config': {

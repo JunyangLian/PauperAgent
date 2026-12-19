@@ -73,7 +73,7 @@ flowchart LR
 
 1. 从 [Releases](https://github.com/JunyangLian/PauperAgent/releases/latest) 下载 `PauperAgent-windows-x64.zip`（[直接下载](https://github.com/JunyangLian/PauperAgent/releases/latest/download/PauperAgent-windows-x64.zip)，大小与 SHA-256 见 Release 说明）。
 2. **完整解压**到任意可写目录（支持中文和空格路径），保持 `PauperAgent.exe` 与 `_internal/` 在同一目录；不要在 ZIP 预览里直接运行，也不要只复制 exe。
-3. 双击 `PauperAgent.exe`，点击左侧栏「重复任务」。
+3. 双击 `PauperAgent.exe`，点击左侧栏「重复任务」或「任务模板」。
 
 **离线体验（无需 API Key）**：点击「重复任务」→「离线体验」，或运行 `PauperAgent.exe --retail-demo`。该模式使用 `RetailDemoClient` 与内置 `DEMO_INPUTS` / `NEW_INPUTS` 创建独立临时工作区和独立模型池，界面标注「模拟回复 · 仅生成本地审核草案」；不会读取私人订单、覆盖真实工作区或发起外部请求。可切换订单 `700001` 的「蓝杯未指定行号 / 补上 `order_line_no=2`」两种公开条件，重新开始只清理本次演示创建的文件。
 
@@ -84,6 +84,19 @@ flowchart LR
 ![重复任务：合规候选手动发布并可选择新版本](assets/screenshots/m5-repeat-hub-published-20261219.png)
 
 ![重复任务：查看公开订单的逐条决定与证据引用](assets/screenshots/m5-repeat-hub-result-explicit-20261219.png)
+
+### 三类任务模板、执行者与预填字段
+
+桌面「任务模板」面板列出三类可操作模板及各自的合成样例、可编辑参数、输入目录与预期产物预览；三族共用冻结版本、分批交付 `deliveries/<workflow>/<batch>/<output>`、审批、拒绝续跑、重启恢复与历史不覆盖。
+
+| 模板 | 输出 | 由谁执行 | 需预填字段与格式 | 停机/降级规则 |
+|---|---|---|---|---|
+| 企业售后审核 `retail_after_sales` | `after_sales_review.json` | Teacher/Student 模型池（离线模拟或真实模型）+ 宿主规则与审批 | `orders.json`（order_id/order_time/customer/lines：line_no,sku,description,quantity,unit_price_pence）、`messages.json`（message_id/order_id/customer/received_time/text，同 SKU 可带 order_line_no）、`cancellations.json`、`policy.json`、`policy.txt` | 缺关键输入/政策变化在写入前停止；同 SKU 缺行号暂缓，补行号后退款 |
+| 科研文献筛选 `literature_screening` | `screening.json` | **宿主确定性规则（0 模型调用）**，按结构化字段筛选 | `protocol.json`（`protocol_version=1`）、`params.json`（`min_year`/`max_year`）、`papers.json` 或 `papers_partN.json`；每篇：`paper_id/title/year/sentences\|abstract_sentences[{sid,text}]/study_type(empirical\|non_empirical)/focus(triage\|other)/triage_scope(primary\|background)/dataset_type(real_tickets\|synthetic_toy\|other_domain\|undisclosed)/metrics[]`，可选 `duplicate_of/publication_type` | 协议版本漂移零写入；字段为 include 但摘要文本出现“仅综述/无实验”等否定或缺少支持句/弱相关时，降级为 `uncertain/insufficient_evidence` 待核对并标记 `text_field_contradiction`/`missing_text_support`，**不会把首句自动当作已核验证据**；未知文件/非法字段先定位再停止 |
+| 个人账本整理 `personal_ledger` | `ledger.json` | **宿主确定性规则（0 模型调用）**，整数分精确守恒 | `accounts.json`（account_id/channel/owner/name?）、`policy.json`（`policy_version=1`，可选 FX 字段）、`params.json`（`reporting_month`、`category_keywords`）、`txns.json` 或 `bank_txns.json`+`wallet_txns.json`；每笔：`tx_id\|record_id/account_id/timestamp/posted_date/amount_cents(int)/type(purchase\|refund\|transfer\|advance\|reimbursement)/counterparty/memo\|note`，可选 `external_ref/mirror_of/related_account_id/order_ref/currency` | 政策版本漂移零写入；外币且 `requires_fx_rate_lookup=true` → `out_of_capability` 零写入；缺输入/未知文件先定位停止；歧义退款/空 memo/未匹配报销进入 `pending` 不计总额 |
+
+- **从样例创建流程（最小入口）**：选择受支持的 `literature_screening` 或 `personal_ledger` 模板，编辑参数、导入示例输入与目标 JSON、声明可变化字段和停机条件，再导入独立验证样例输入与目标 JSON；服务端用同一宿主规则复算并逐路径比对目标 JSON，通过后冻结新版本。当前入口做的是**参数配置与目标比对**，不训练新模型，不代表跨领域模型教学收益；验证样例必须与示例在业务输入上有效不同（仅空白、键序、文件名或标签变化会被拒绝），独立验证摘要与结论写入冻结收据。售后规则仍通过「教学与验收」的 Teacher 示范 + 当前 Student 独立复验创建。
+- **证据边界**：售后模板可走模型教学与独立 Student 回放；文献与账本为宿主确定性规则模板，不能把三族运行结果合并宣称为跨领域模型教学收益。文献/账本证据由本机 mock 服务或宿主直接产生，真实模型成绩需另做人工冒烟。
 
 ### 版本变更（2026-12-18 · M5 桌面版）
 
@@ -193,7 +206,7 @@ node --test "tests/*.test.cjs"
 ## 能力边界与来源声明
 
 - **能力边界**：定位为本地单用户工作台（无多用户队列）；通用 host 路径无容器级隔离，生产多租户可将 [`workflow_sandbox.py`](kernel/workflow_sandbox.py) 替换为 Firecracker/Docker + seccomp；单工作区上限 32 目标 / 500 任务 / 50 层；隐私模块为策略门禁而非通用语义审计。
-- **桌面「重复任务」范围**：当前仅支持内置 `retail_after_sales` 模板与公开示范订单，不承诺任意任务自动学习；离线体验只生成本地审核草案，不连接真实退款或支付系统。
+- **桌面「重复任务」范围**：内置三类模板（`retail_after_sales` 模型+宿主规则、`literature_screening` 与 `personal_ledger` 宿主确定性规则）；从样例创建流程当前仅支持文献与账本模板的参数配置和目标比对，不训练新模型，不承诺任意任务自动学习；离线体验只生成本地审核草案，不连接真实退款或支付系统。
 - **便携版限制**：未代码签名，Windows SmartScreen 可能提示未知发布者；依赖系统 WebView2 Runtime；便携版不捆绑 Python。
 - **参与贡献**：提交前请运行 `python -X utf8 -m pytest -q` 与 `node --test "tests/*.test.cjs"`，切勿提交 `.env`、API Key 或 `.kernel/` 状态；问题反馈请走 [Issues](https://github.com/JunyangLian/PauperAgent/issues)。
 - **许可与来源**：仓库当前**无根目录 LICENSE 文件**；Agent Harness 底座源自 [Pico](https://gitee.com/htxoffical/pico)（未附带独立开源协议，见 [UPSTREAM_NOTICE.md](UPSTREAM_NOTICE.md)）；内置技能包含对 [Superpowers](https://github.com/obra/superpowers)（MIT）的精简中文适配；评测集见 [GoalTree-Benchmark](https://github.com/JunyangLian/GoalTree-Benchmark)。

@@ -291,6 +291,8 @@ def template_catalog():
             'title': '企业售后审核',
             'output': 'after_sales_review.json',
             'inputs': ['orders.json', 'cancellations.json', 'messages.json', 'policy.json', 'policy.txt'],
+            'executor': 'Teacher/Student 模型（模拟服务或真实模型池）+ 宿主规则与人工审批；可由教学与验收生成规则并独立复验。',
+            'required_fields': 'orders: order_id/order_time/customer/lines(line_no,sku,description,quantity,unit_price_pence)；messages: message_id/order_id/customer/received_time/text（同 SKU 可带 order_line_no）；cancellations/policy 按售后契约；policy.txt 文本。',
             'description': '按批次输出 after_sales_review.json；同 SKU 缺行号暂缓，补足行号后正确退款；支持从教学与验收生成候选规则并独立复验。',
             'formats': 'JSON/文本；policy.json 政策不变；仅支持本售后契约，不连接真实退款系统。',
             'editable_params': [
@@ -308,8 +310,10 @@ def template_catalog():
             'title': '科研文献筛选',
             'output': 'screening.json',
             'inputs': ['protocol.json', 'params.json', 'papers.json 或 papers_partN.json'],
-            'description': '对合成摘要按 protocol/params 输出 include/exclude/uncertain 三态与原文句 ID 证据；覆盖年份边界、重复预印本、背景提及与证据不足。',
-            'formats': 'JSON；每篇论文需 paper_id/title/year/sentences|abstract_sentences/study_type/focus/triage_scope/dataset_type/metrics；不支持真实 PDF 解析。',
+            'executor': '宿主确定性规则（0 模型调用）：按结构化字段筛选；摘要文本与字段矛盾或缺少支持句时降级为 uncertain/insufficient_evidence 待核对，不把首句当成已核验证据。',
+            'required_fields': 'protocol.json: protocol_version=1；params.json: min_year/max_year；每篇论文预填 paper_id/title/year/sentences|abstract_sentences[{sid,text}]/study_type(empirical|non_empirical)/focus(triage|other)/triage_scope(primary|background)/dataset_type(real_tickets|synthetic_toy|other_domain|undisclosed)/metrics[]，可选 duplicate_of/publication_type。',
+            'description': '按结构化字段与摘要文本支持检查输出 include/exclude/uncertain 三态与原文句 ID 证据；覆盖年份边界、重复预印本、背景提及、否定/弱相关/无支持句降级待核对。',
+            'formats': 'JSON；每篇论文需上述预填字段；不支持真实 PDF 解析；不宣称跨领域模型教学收益。',
             'editable_params': [
                 {'key': 'min_year', 'label': '最小年份 (min_year)', 'type': 'int', 'default': 2020},
                 {'key': 'max_year', 'label': '最大年份 (max_year)', 'type': 'int', 'default': 2023},
@@ -323,8 +327,10 @@ def template_catalog():
             'title': '个人账本整理',
             'output': 'ledger.json',
             'inputs': ['accounts.json', 'policy.json', 'params.json', 'txns.json 或 bank_txns.json + wallet_txns.json'],
+            'executor': '宿主确定性规则（0 模型调用）：整数分守恒、去重与配对；不调用模型，不代表模型教学收益。',
+            'required_fields': 'accounts.json: accounts[{account_id,channel(bank|wallet),owner(self|other),name?}]；policy.json: policy_version=1(可选 requires_fx_rate_lookup/base_currency)；params.json: reporting_month(YYYY-MM)/category_keywords；交易预填 tx_id|record_id/account_id/timestamp/posted_date/amount_cents(int)/type(purchase|refund|transfer|advance|reimbursement)/counterparty/memo|note，可选 external_ref/mirror_of/related_account_id/order_ref/currency。',
             'description': '按 integer cents 精确守恒整理交易：自转账不重复计费、退款冲销、同额歧义暂缓、月份切换与策略漂移零写入。',
-            'formats': 'JSON；金额必须为整数 cents；kind 为 purchase/refund/transfer/advance/reimbursement；不支持外币汇率表或 PDF/CSV 账单解析。',
+            'formats': 'JSON；金额必须为整数 cents；不支持外币汇率表或 PDF/CSV 账单解析。',
             'editable_params': [
                 {'key': 'reporting_month', 'label': '报告月份 (reporting_month)', 'type': 'month', 'default': '2026-11'},
                 {'key': 'category_keywords', 'label': '分类关键词 (JSON)', 'type': 'json',
@@ -515,6 +521,83 @@ def _diff(expected, actual, path='$', issues=None, limit=12):
     return issues
 
 
+def _normalize_semantic(value):
+    if isinstance(value, str):
+        return ' '.join(value.split())
+    if isinstance(value, list):
+        return [_normalize_semantic(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _normalize_semantic(value[key]) for key in sorted(value)}
+    return value
+
+
+def canonical_business_input(family, files, params=None):
+    """Effective business inputs, ignoring whitespace, key order, aliases and file names."""
+    parsed = {name: json.loads(text) for name, text in files.items()}
+    defaults = default_config(family, params or {})['defaults']['params']
+    if family == 'literature_screening':
+        raw_papers = []
+        if 'papers.json' in parsed:
+            raw_papers = parsed['papers.json'].get('papers', [])
+        else:
+            part_names = sorted((int(name[len('papers_part'):-len('.json')]), name)
+                                for name in parsed if name.startswith('papers_part') and name.endswith('.json'))
+            for _num, name in part_names:
+                raw_papers.extend(parsed[name].get('papers', []))
+        papers = []
+        for record in raw_papers:
+            item = dict(record)
+            if 'abstract_sentences' in item and 'sentences' not in item:
+                item['sentences'] = item.pop('abstract_sentences')
+            item.setdefault('publication_type', 'peer_reviewed')
+            item.setdefault('duplicate_of', None)
+            item.setdefault('metrics', [])
+            papers.append(_normalize_semantic(item))
+        papers.sort(key=lambda item: str(item.get('paper_id', '')))
+        return _normalize_semantic({
+            'protocol': parsed.get('protocol.json', {}),
+            'params': {**defaults, **parsed.get('params.json', {})},
+            'papers': papers,
+        })
+    if family == 'personal_ledger':
+        raw_txns = []
+        if 'txns.json' in parsed:
+            raw_txns = parsed['txns.json'].get('transactions', [])
+        else:
+            for name in ('bank_txns.json', 'wallet_txns.json'):
+                raw_txns.extend(parsed.get(name, {}).get('transactions', []))
+        transactions = []
+        for record in raw_txns:
+            item = dict(record)
+            if 'tx_id' not in item and 'record_id' in item:
+                item['tx_id'] = item.pop('record_id')
+            if 'memo' not in item and 'note' in item:
+                item['memo'] = item.pop('note')
+            item.setdefault('memo', '')
+            for key in ('external_ref', 'mirror_of', 'related_account_id', 'order_ref', 'currency'):
+                if item.get(key) is None:
+                    item.pop(key, None)
+            transactions.append(_normalize_semantic(item))
+        transactions.sort(key=lambda item: str(item.get('tx_id', '')))
+        accounts = sorted(
+            (_normalize_semantic(item) for item in parsed.get('accounts.json', {}).get('accounts', [])),
+            key=lambda item: str(item.get('account_id', '')))
+        return _normalize_semantic({
+            'policy': parsed.get('policy.json', {}),
+            'params': {**defaults, **parsed.get('params.json', {})},
+            'accounts': accounts,
+            'transactions': transactions,
+        })
+    raise TemplateError('unsupported template family: %s' % family)
+
+
+def business_input_digest(family, files, params=None):
+    import hashlib as _hashlib
+    canonical = canonical_business_input(family, files, params)
+    return _hashlib.sha256(json.dumps(canonical, ensure_ascii=False, sort_keys=True,
+                                      separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
 def build_template_workflow(family, name, params, mutable_fields, stop_conditions,
                             example_inputs, example_target, verification_inputs, verification_target):
     """Validate imported example/verification samples and build a workflow body."""
@@ -546,8 +629,12 @@ def build_template_workflow(family, name, params, mutable_fields, stop_condition
         raise TemplateError('声明的停机条件包含不支持的项。')
     issues = []
     checks = []
-    for label, files, target in (('example', _apply_params(family, example_inputs, params or {}), example_target),
-                                 ('verification', _apply_params(family, verification_inputs, params or {}), verification_target)):
+    effective = {
+        'example': _apply_params(family, example_inputs, params or {}),
+        'verification': _apply_params(family, verification_inputs, params or {}),
+    }
+    for label, files, target in (('example', effective['example'], example_target),
+                                 ('verification', effective['verification'], verification_target)):
         spec = compile_host_template(family, config)
         result = execute_host_template(spec, files)
         if result.get('status') != 'completed':
@@ -565,9 +652,22 @@ def build_template_workflow(family, name, params, mutable_fields, stop_condition
     if issues:
         raise TemplateError(json.dumps({'message': '示例与目标 JSON 校验未通过', 'issues': issues[:16]},
                                        ensure_ascii=False))
+    example_digest = business_input_digest(family, effective['example'], params or {})
+    verification_digest = business_input_digest(family, effective['verification'], params or {})
+    if example_digest == verification_digest:
+        raise TemplateError(json.dumps({
+            'message': '验证样例与示例输入在业务上相同：仅改变空白、键序、文件名或示例标签不算有效变化；'
+                       '请更换独立验证样例。本次未标记独立验证通过、未冻结流程；预览与未验收草稿仍可继续使用。',
+            'issues': [{'code': 'verification_not_independent',
+                        'message': 'effective business inputs are identical'},
+                       {'code': 'draft_only',
+                        'message': 'preview/draft remains available; frozen workflow was not created'}],
+        }, ensure_ascii=False))
     config['samples'] = {
-        'example_sha256': canonical_files_sha256(example_inputs),
-        'verification_sha256': canonical_files_sha256(verification_inputs),
+        'example_sha256': example_digest,
+        'verification_sha256': verification_digest,
+        'independent': True,
+        'verification_status': 'independent_verification_passed',
     }
     executable = compile_host_template(family, config)
     output_name = OUTPUT_BY_FAMILY[family]
@@ -591,6 +691,7 @@ def build_template_workflow(family, name, params, mutable_fields, stop_condition
         'checks': [
             'example sample matches imported target JSON',
             'independent verification sample matches imported target JSON',
+            'verification business inputs differ from example business inputs',
             'all input transactions/papers are accounted for without silent drop',
         ],
         'escalations': ['missing_required', 'invalid_input', 'policy_drift', 'unexpected_input_file'],
@@ -600,5 +701,7 @@ def build_template_workflow(family, name, params, mutable_fields, stop_condition
         'family': family, 'checks': checks,
         'example_sha256': config['samples']['example_sha256'],
         'verification_sha256': config['samples']['verification_sha256'],
+        'independent': True,
+        'verification_status': 'independent_verification_passed',
     }
     return body, metadata

@@ -735,11 +735,12 @@ class Workbench:
                                      compile_host_template, default_config)
         try:
             store = WorkflowStore(self.root)
-            existing = {w.get('family') for w in self.workflow_catalog()}
-            if {'literature_screening', 'personal_ledger'} <= existing:
+            existing_names = {w.get('name') for w in self.workflow_catalog()}
+            if {DEFAULT_WORKFLOW_NAMES['literature_screening'],
+                    DEFAULT_WORKFLOW_NAMES['personal_ledger']} <= existing_names:
                 return
             for family in ('literature_screening', 'personal_ledger'):
-                if family in existing:
+                if DEFAULT_WORKFLOW_NAMES[family] in existing_names:
                     continue
                 config = default_config(family)
                 executable = compile_host_template(family, config)
@@ -917,10 +918,16 @@ class Workbench:
             body,
             source={'origin': 'sample_import', 'family': metadata['family'],
                     'example_sha256': metadata['example_sha256'],
-                    'verification_sha256': metadata['verification_sha256']},
+                    'verification_sha256': metadata['verification_sha256'],
+                    'independent': metadata.get('independent'),
+                    'verification_status': metadata.get('verification_status')},
             make_current=False,
         )
         return {'ok': True, 'status': 'frozen', 'checks': metadata['checks'],
+                'verification': {'independent': metadata.get('independent'),
+                                 'status': metadata.get('verification_status'),
+                                 'example_sha256': metadata['example_sha256'],
+                                 'verification_sha256': metadata['verification_sha256']},
                 'workflow': {'name': frozen['name'], 'version': frozen['version'],
                              'sha256': frozen['sha256'], 'path': frozen.get('path'),
                              'family': metadata['family']}}
