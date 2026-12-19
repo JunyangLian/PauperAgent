@@ -7,7 +7,7 @@ from kernel import privacy
 from kernel.privacy import PrivacyDenied, PrivacyStore
 from kernel.repeatable import RepeatableRunner, WorkflowStore
 from kernel.retail_flow import FAMILY
-from kernel.retail_samples import DEMO_INPUTS, DEMO_ITEMS, DEMO_REVIEW, TEACHER_RULES
+from kernel.retail_samples import DEMO_INPUTS, DEMO_ITEMS, DEMO_REVIEW, NEW_ITEMS, TEACHER_RULES
 from kernel.web import RequestError, Workbench
 from kernel.workflow_schema import validate_workflow
 
@@ -30,7 +30,9 @@ class GuardedFixture:
         if 'Extract the reusable extraction rules' in prompt:
             return json.dumps({'rules': TEACHER_RULES, 'escalations': []}, ensure_ascii=False)
         if 'Extract every after-sales request' in prompt:
-            return json.dumps({'items': DEMO_ITEMS}, ensure_ascii=False)
+            if '554495' in prompt:
+                return json.dumps({'items': DEMO_ITEMS}, ensure_ascii=False)
+            return json.dumps({'items': NEW_ITEMS}, ensure_ascii=False)
         return 'invalid extraction'
 
 

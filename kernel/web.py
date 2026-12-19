@@ -6,6 +6,7 @@ import difflib
 import hmac
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -692,9 +693,32 @@ class Workbench:
     def workflow_candidates(self):
         from .repeatable import WorkflowCandidateStore
         try:
-            return WorkflowCandidateStore(self.root).list(30)
+            rows = WorkflowCandidateStore(self.root).list(30)
         except (OSError, ValueError, KeyError):
             return []
+        try:
+            current_binding = self._current_student_binding()
+        except Exception:  # noqa: BLE001 - status annotation must not break config
+            current_binding = None
+        for row in rows:
+            replay = row.get('student_replay') or {}
+            summary = replay.get('summary') or {}
+            binding = row.get('student_binding') or replay.get('binding') or {}
+            row['student_replay_summary'] = {
+                key: summary.get(key) for key in (
+                    'total', 'passed', 'baseline_passed_cases', 'candidate_passed_cases',
+                    'candidate_all_passed', 'fixes', 'regressions', 'severe_false_approvals',
+                    'omissions', 'improvement_observed', 'improvement_text', 'verdict',
+                    'verdict_text', 'development_replay', 'insufficient_evidence', 'cost')
+                if key in summary
+            }
+            row['evidence_states'] = summary.get('evidence_states') or []
+            row['binding_matches'] = bool(current_binding is not None and binding == current_binding)
+            row['pending_revalidation'] = bool(replay and not row['binding_matches'])
+            if not replay:
+                row['pending_revalidation'] = True
+                row['student_replay_summary'] = {'verdict': 'pending', 'verdict_text': '待复验：缺少独立 Student 回放证据'}
+        return rows
 
     def workflow_demos(self):
         from .retail_samples import demo_cases
@@ -928,7 +952,8 @@ class Workbench:
         entry, endpoint = self.model_registry.get_model_and_endpoint(reg_id)
         if not endpoint:
             raise RequestError('原模型条目已不存在，无法写入反馈。', 404)
-        escalated = bool(adaptive.get('escalated_by_teacher'))
+        escalation = rec.get('escalation') if isinstance(rec.get('escalation'), dict) else {}
+        escalated = bool(adaptive.get('escalated_by_teacher') or escalation.get('used'))
         asset_ver = str(adaptive.get('guard_rules_version') or adaptive.get('teaching_version') or 'none')
         receipt_id = f"wf_feedback:{rid}:{reg_id}:{task_sig}"
         tokens = rec.get('input_tokens')
@@ -986,12 +1011,194 @@ class Workbench:
                 'sha256': frozen['sha256'], 'path': frozen['path'],
                 'frozen_at': frozen.get('frozen_at', '')}
 
+    def _extraction_call_fn(self, client):
+        """Return a prompt -> (text, metadata) callback for Student/Teacher clients."""
+        max_tokens = max(2048, self.max_new_tokens)
+
+        def call(prompt):
+            if hasattr(client, 'chat_messages'):
+                msg, meta = client.chat_messages([{'role': 'user', 'content': prompt}], max_tokens)
+                return str((msg or {}).get('content') or ''), (meta if isinstance(meta, dict) else {})
+            if hasattr(client, 'chat'):
+                reply = client.chat(prompt, max_new_tokens=max_tokens)
+                if isinstance(reply, tuple):
+                    return str(reply[0] or ''), (reply[1] if len(reply) > 1 and isinstance(reply[1], dict) else {})
+                return str(reply or ''), (getattr(client, 'last_completion_metadata', {}) or {})
+            text = client.complete(prompt, max_tokens)
+            return str(text or ''), (getattr(client, 'last_completion_metadata', {}) or {})
+        return call
+
+    def _current_student_binding(self, roles=None, worker=None):
+        """Identity of the Student deployment that produced (or must match) replay evidence."""
+        if self.workflow_offline:
+            model = getattr(worker or self.model, 'model', '') or 'offline'
+            return {'model_source': 'offline_demo', 'simulated': True,
+                    'student_registry_id': '', 'student_model': model,
+                    'student_deployment_fingerprint': 'offline_scripted',
+                    'protocol': 'scripted_fixture'}
+        if roles is None:
+            roles = self.workflow_roles(task_signature='retail_after_sales', workflow_exists=True,
+                                        execution_stage='execute')
+        res = roles.get('role_decision') or {}
+        dec = (res.get('decisions') or {}).get('student') or {}
+        rid = str(dec.get('selected') or '')
+        meta = dec.get('selected_meta') or {}
+        model = str(meta.get('model_id') or getattr(worker or self.model, 'model', '') or '')
+        fp = str(meta.get('deployment_fingerprint') or '')
+        if not fp and rid:
+            try:
+                _e, _p, sm, fp = self._student_deployment_info(rid)
+                model = model or sm or ''
+            except Exception:  # noqa: BLE001 - identity remains incomplete if registry is unavailable
+                pass
+        return {'model_source': 'model_pool' if self._use_model_pool() else 'legacy_env',
+                'simulated': False,
+                'student_registry_id': rid, 'student_model': model,
+                'student_deployment_fingerprint': fp,
+                'protocol': str(meta.get('provider_type') or meta.get('api_format') or '')}
+
+    def _estimate_replay_cost(self, binding, stats):
+        from .student_replay import CallStats  # noqa: F401 - documented protocol import
+        stats = stats or {}
+        rid = str((binding or {}).get('student_registry_id') or '')
+        inp = stats.get('input_tokens')
+        out = stats.get('output_tokens')
+        if binding.get('model_source') != 'model_pool':
+            return {'status': 'not_applicable_simulated' if binding.get('simulated') else 'not_reported', 'amount': None}
+        if not rid or not isinstance(inp, int) or not isinstance(out, int):
+            return {'status': 'not_reported', 'amount': None}
+        try:
+            entry, _endpoint = self.model_registry.get_model_and_endpoint(rid)
+        except Exception:  # noqa: BLE001
+            return {'status': 'not_reported', 'amount': None}
+        pricing = (entry or {}).get('pricing') or {}
+        pin = pricing.get('input_per_million')
+        pout = pricing.get('output_per_million')
+        if not isinstance(pin, (int, float)) or not isinstance(pout, (int, float)):
+            return {'status': 'not_reported', 'amount': None}
+        return {'status': 'reported', 'amount': round(pin * inp / 1_000_000 + pout * out / 1_000_000, 6)}
+
+    def _paired_student_replay(self, worker, teacher, rules, base_executable, binding):
+        from .student_replay import evidence_digest, guidance_prompt, paired_replay
+        call_fn = self._extraction_call_fn(worker)
+        guidance_fn = None
+        if teacher is not None:
+            teacher_call = self._extraction_call_fn(teacher)
+
+            def guidance_fn(summary):
+                text, _meta = teacher_call(guidance_prompt(summary))
+                return text
+        result = paired_replay(base_executable, rules, call_fn, teacher_guidance_fn=guidance_fn)
+        result['binding'] = dict(binding)
+        summary = result.setdefault('summary', {})
+        summary['cost'] = {
+            'baseline': self._estimate_replay_cost(binding, result.get('baseline_stats')),
+            'candidate': self._estimate_replay_cost(binding, result.get('candidate_stats')),
+        }
+        result['digest'] = evidence_digest(result)
+        return result
+
+    def _record_teacher_candidate_feedback(self, candidate, *, passed, resolution_info, replay):
+        """Record Teacher candidate quality separately from Student delivery feedback."""
+        if self.workflow_offline or not self._use_model_pool():
+            return
+        try:
+            dec = ((resolution_info or {}).get('decisions') or {}).get('teacher') or {}
+            rid = str(dec.get('selected') or '')
+            if not rid:
+                return
+            entry, endpoint = self.model_registry.get_model_and_endpoint(rid)
+            if not isinstance(entry, dict) or not isinstance(endpoint, dict):
+                return
+            self.role_capabilities.record_verified_feedback(
+                receipt_id=f"wf_candidate:{candidate['id']}:{rid}:retail_after_sales",
+                entry=entry, endpoint=endpoint, task_signature='retail_after_sales',
+                role='teacher', verdict='accepted' if passed else 'needs_correction',
+                stage_kind='final', escalated_by_teacher=False, false_approval=False,
+                unexpected_write=False, tokens=None, duration_ms=None,
+                note=('候选规则通过能力验收与独立 Student 回放' if passed
+                      else '候选规则未通过独立 Student 回放'),
+                workspace_id=self._workspace_capability_id(),
+                strategy=str((self.model_registry.data.get('routing') or {}).get('strategy') or 'balanced'),
+                asset_version=str((replay or {}).get('replay_set_sha256') or 'none')[:16],
+                profile_scope='production',
+            )
+        except Exception:  # noqa: BLE001 - capability feedback is auxiliary and never blocks teaching
+            logging.getLogger(__name__).debug('teacher candidate feedback skipped', exc_info=True)
+
+    def student_check_baseline(self, data=None):
+        """Calibrate the current Student on the baseline flow before optional teaching."""
+        if self.active_id:
+            raise RequestError('已有任务正在执行，请等待结束后再检查 Student。', 409)
+        from .repeatable import RETAIL, WorkflowStore
+        from .student_replay import evidence_digest, single_replay
+        store = WorkflowStore(self.root)
+        baseline = next((item for item in store.list(200)
+                         if item.get('name') == 'retail-after-sales-baseline'), None)
+        if baseline is None:
+            return {'ok': True, 'has_baseline': False, 'passed': False, 'recommended': 'teach',
+                    'message': '首次业务尚无基础流程：正常进入 Teacher 示范教学。'}
+        frozen = store.load(baseline['name'], baseline['version'])
+        base_executable = {key: value for key, value in
+                           (frozen.get('workflow') or {}).get('executable', {}).items()
+                           if key != 'rules'}
+        teacher, worker, _reviewer, roles, resolution_info = self._workflow_clients_with_decision(
+            self.make_model(), task_signature=RETAIL, workflow_exists=True)
+        binding = self._current_student_binding(roles, worker)
+        result = single_replay(base_executable, self._extraction_call_fn(worker))
+        result['binding'] = binding
+        result['digest'] = evidence_digest(result)
+        passed = bool((result.get('summary') or {}).get('passed'))
+        return {
+            'ok': True, 'has_baseline': True, 'passed': passed,
+            'recommended': 'keep_baseline' if passed else 'teach',
+            'baseline': {'name': baseline['name'], 'version': baseline['version'],
+                         'sha256': baseline['sha256']},
+            'student_replay': result, 'student_binding': binding,
+            'message': ('当前 Student 已通过基础流程独立回放；默认推荐沿用基础流程（可主动发起教学）。'
+                        if passed else
+                        '当前 Student 未通过基础流程独立回放；建议进入 Teacher 示范教学或检查模型配置。'),
+        }
+
+    def revalidate_candidate(self, candidate_id, data=None):
+        """Re-run paired Student replay for a candidate on the current deployment."""
+        if self.active_id:
+            raise RequestError('已有任务正在执行，请等待结束后再复验候选。', 409)
+        from .repeatable import RETAIL, RepeatableError, WorkflowCandidateStore, WorkflowStore
+        store = WorkflowCandidateStore(self.root)
+        try:
+            candidate = store.load(candidate_id)
+        except (RepeatableError, OSError, ValueError) as exc:
+            raise RequestError('候选规则不存在或损坏：%s' % exc, 404) from exc
+        if candidate.get('status') == 'published':
+            raise RequestError('已发布候选的回放证据不可修改。', 409)
+        base_ref = candidate.get('base_workflow') or {}
+        try:
+            base = WorkflowStore(self.root).load(base_ref['name'], base_ref['version'])
+        except (OSError, ValueError, KeyError, RepeatableError) as exc:
+            raise RequestError('候选绑定的基础流程不可用。', 409) from exc
+        if base.get('sha256') != base_ref.get('sha256'):
+            raise RequestError('候选绑定的基础流程哈希已变化。', 409)
+        base_executable = {key: value for key, value in
+                           (base.get('workflow') or {}).get('executable', {}).items()
+                           if key != 'rules'}
+        teacher, worker, _reviewer, roles, resolution_info = self._workflow_clients_with_decision(
+            self.make_model(), task_signature=RETAIL, workflow_exists=True)
+        binding = self._current_student_binding(roles, worker)
+        replay = self._paired_student_replay(
+            worker, teacher, candidate['rules'], base_executable, binding)
+        updated = store.update_evidence(candidate_id, student_replay=replay,
+                                        student_binding=binding, pending_revalidation=False)
+        return {'ok': True, 'candidate': updated, 'student_replay': replay,
+                'student_binding': binding}
+
     def teach_workflow(self, data):
         """Teacher demonstration -> candidate rules -> paired replay admissions."""
         from .repeatable import RETAIL, RepeatableRunner, WorkflowCandidateStore, digest
-        from .retail_flow import RULES_VERSION, rules_digest
+        from .retail_flow import DEFAULT_RULES, RULES_VERSION, rules_digest
         from .retail_admission import evaluate
         from .retail_samples import DEMO_INPUTS, DEMO_REVIEW
+        from .student_replay import evidence_digest, replay_set_sha256
         family = str(data.get('family') or RETAIL)
         case_id = str(data.get('case_id') or 'retail_teach_refund')
         if family != RETAIL:
@@ -1000,7 +1207,8 @@ class Workbench:
             raise RequestError('未知的示范示例。')
         inputs = dict(DEMO_INPUTS)
         outputs = ['after_sales_review.json']
-        teacher, worker, roles = self._workflow_clients(self.make_model())
+        teacher, worker, _reviewer, roles, resolution_info = self._workflow_clients_with_decision(
+            self.make_model(), task_signature=RETAIL, workflow_exists=False)
         runner = RepeatableRunner(teacher, worker, root=self.root, family=RETAIL,
                                   max_new_tokens=max(4096, self.max_new_tokens),
                                   enable_worker=True, enable_escalation=True)
@@ -1022,17 +1230,58 @@ class Workbench:
         baseline = self._ensure_retail_baseline(workflow)
         base_executable = {key: value for key, value in
                            (workflow.get('executable') or {}).items() if key != 'rules'}
+        # Layer 1: rule acceptance (host-owned policy logic, deterministic).
         acceptance = evaluate(base_executable, rules)
+        binding = self._current_student_binding(roles, worker)
+        # Layer 2/3: independent Student replay + paired baseline/candidate evidence.
+        if acceptance.get('passed'):
+            try:
+                replay = self._paired_student_replay(worker, teacher, rules, base_executable, binding)
+            except Exception as exc:  # noqa: BLE001 - surfaced as a clear待复验 error
+                raise RequestError('独立 Student 回放未能完成：%s；候选保留为待复验，基础流程仍可用。'
+                                   % str(exc)[:160], 503) from exc
+        else:
+            replay = {
+                'version': 1, 'kind': 'paired_student_replay',
+                'replay_set_sha256': replay_set_sha256(),
+                'baseline_rules_sha256': rules_digest(DEFAULT_RULES),
+                'candidate_rules_sha256': rules_digest(rules),
+                'cases': [],
+                'guidance_retry': None,
+                'binding': dict(binding),
+                'summary': {
+                    'total': 0, 'baseline_passed_cases': 0, 'candidate_passed_cases': 0,
+                    'candidate_all_passed': False, 'passed': False,
+                    'fixes': 0, 'regressions': 0, 'equal_no_gain': 0, 'both_failed': 0,
+                    'severe_false_approvals': 0, 'omissions': 0,
+                    'improvement_observed': False, 'improvement_text': '证据不足',
+                    'development_replay': False, 'guided_cases': [],
+                    'insufficient_evidence': True,
+                    'evidence_states': ['normal_delivery', 'missing_info_hold', 'supplemented_delivery'],
+                    'verdict': 'failed',
+                    'verdict_text': '规则验收未通过，未进入 Student 独立回放（待复验）',
+                    'cost': {'baseline': {'status': 'not_reported', 'amount': None},
+                             'candidate': {'status': 'not_reported', 'amount': None}},
+                },
+                'baseline_stats': {}, 'candidate_stats': {},
+            }
+            replay['digest'] = evidence_digest(replay)
         candidate = WorkflowCandidateStore(self.root).create(
             family=RETAIL, base_workflow={'name': baseline['name'],
                                           'version': baseline['version'],
                                           'sha256': baseline['sha256']},
             rules=rules, source_demonstration_sha256=digest(demo.get('writes') or {}),
-            acceptance=acceptance)
+            acceptance=acceptance,
+            extra={'student_replay': replay, 'student_binding': binding,
+                   'pending_revalidation': False})
+        self._record_teacher_candidate_feedback(
+            candidate, passed=bool(acceptance.get('passed') and replay.get('summary', {}).get('passed')),
+            resolution_info=resolution_info, replay=replay)
         return {
             'status': 'blocked' if not acceptance['passed'] else 'candidate',
             'family': RETAIL, 'case_id': case_id, 'roles': roles,
             'candidate': candidate, 'acceptance': acceptance, 'baseline': baseline,
+            'student_replay': replay, 'student_binding': binding,
             'workflow': {'name': workflow['name'], 'family': RETAIL,
                          'steps': workflow.get('steps'), 'checks': workflow.get('checks')},
             'rules': {'version': RULES_VERSION, 'sha256': rules_digest(rules),
@@ -1054,6 +1303,7 @@ class Workbench:
     def _publish_candidate(self, candidate_id, data):
         from .repeatable import RepeatableError, WorkflowCandidateStore, WorkflowStore, digest
         from .retail_admission import evaluate
+        from .retail_flow import rules_digest
         from .workflow_schema import validate_workflow
         store = WorkflowCandidateStore(self.root)
         candidate_hash = str(data.get('candidate_sha256') or '')
@@ -1079,6 +1329,28 @@ class Workbench:
             raise RequestError('准入回放结果与候选记录不一致，请重新教学。', 409)
         if not acceptance.get('passed'):
             raise RequestError('候选规则未通过准入回放，不能发布。', 409)
+        # Host re-verifies the stored independent Student replay evidence without
+        # paying for model calls again; only content/binding/set changes require it.
+        from .student_replay import evidence_digest, replay_set_sha256
+        replay = candidate.get('student_replay')
+        if not isinstance(replay, dict):
+            raise RequestError('待复验：候选缺少独立 Student 回放证据；基础流程仍可用，请先复验或重新教学。', 409)
+        if replay.get('digest') != evidence_digest(replay):
+            raise RequestError('候选的 Student 回放证据完整性校验失败，请重新复验。', 409)
+        if (replay.get('replay_set_sha256') != replay_set_sha256()
+                or replay.get('candidate_rules_sha256') != rules_digest(candidate['rules'])):
+            raise RequestError('回放集或候选规则已变化，需要重新复验（待复验）。', 409)
+        current_binding = self._current_student_binding()
+        if replay.get('binding') != current_binding:
+            raise RequestError('当前 Student 部署、模型或协议与回放证据不一致：待复验，不会发布。'
+                               '请用当前 Student 重新复验。', 409)
+        replay_summary = replay.get('summary') or {}
+        if (not replay_summary.get('passed') or replay_summary.get('regressions')
+                or replay_summary.get('severe_false_approvals') or replay_summary.get('omissions')
+                or replay_summary.get('insufficient_evidence')
+                and not replay_summary.get('candidate_all_passed')):
+            raise RequestError('Student 独立回放未通过或发现退化/严重错误：%s；不能发布，'
+                               '基础流程仍可用。' % (replay_summary.get('verdict_text') or '未通过'), 409)
         workflow = validate_workflow({
             **(base.get('workflow') or {}),
             'name': candidate.get('workflow_name') or 'verified-retail-after-sales-review',
@@ -3982,6 +4254,7 @@ class Workbench:
                         prompt=task.prompt, write_contents={target_rel: content} if terminal else {},
                         extra={'reviews': reviews, 'delivery': delivery, 'task_signature': RETAIL,
                                'role_decision': base.get('role_decision'),
+                               'escalation': base.get('escalation'),
                                'output_path': target_rel, 'logical_path': OUTPUT,
                                'inputs_sha256': inputs_sha256,
                                'request_id': base.get('request_id', ''),
@@ -4884,6 +5157,11 @@ def make_server(workbench, port=8765, workspace_manager=None):
                         return self.reply(200, workbench.cancel_probe_job(parts[4]))
                 if path in {'/api/workflows/demo', '/api/workflows/teach'}:
                     return self.reply(200, workbench.teach_workflow(data))
+                if path == '/api/workflows/student-check':
+                    return self.reply(200, workbench.student_check_baseline(data))
+                if (len(path.strip('/').split('/')) == 5 and path.strip('/').split('/')[:3] == ['api', 'workflows', 'candidates']
+                        and path.strip('/').split('/')[4] == 'revalidate'):
+                    return self.reply(200, workbench.revalidate_candidate(path.strip('/').split('/')[3], data))
                 if path == '/api/workflows/compiled/freeze':
                     return self.reply(200, workbench.compile_and_freeze_workflow(data))
                 if path == '/api/workflows/assets/action':

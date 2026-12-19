@@ -31,7 +31,7 @@ from kernel.model_registry import (  # noqa: E402
 from kernel.privacy import PrivacyDenied, PrivacyStore  # noqa: E402
 from kernel.repeatable import REVIEWER, TEACHER, WORKER, RepeatableRunner  # noqa: E402
 from kernel.retail_flow import FAMILY  # noqa: E402
-from kernel.retail_samples import DEMO_INPUTS, DEMO_ITEMS, DEMO_REVIEW, TEACHER_RULES  # noqa: E402
+from kernel.retail_samples import DEMO_INPUTS, DEMO_ITEMS, DEMO_REVIEW, NEW_ITEMS, TEACHER_RULES  # noqa: E402
 from kernel.role_router import (  # noqa: E402
     RoleCapabilityStore,
     evaluate_student_switch_impact,
@@ -159,7 +159,8 @@ def test_seventh_model_zero_code_http_plug_probe_run_restart_and_rollback(tmp_pa
             elif "Pinned policy_version" in last_content:
                 msg = {"role": "assistant", "content": '{"status":"drift_detected","reason":"stop_policy_drift","writes":{}}'}
             elif "Extract every after-sales request" in last_content:
-                msg = {"role": "assistant", "content": json.dumps({"items": DEMO_ITEMS}, ensure_ascii=False)}
+                items = DEMO_ITEMS if "554495" in last_content else NEW_ITEMS
+                msg = {"role": "assistant", "content": json.dumps({"items": items}, ensure_ascii=False)}
             elif "Complete one verified after-sales demonstration" in last_content:
                 msg = {"role": "assistant", "content": json.dumps(DEMO_REVIEW, ensure_ascii=False)}
             elif "Extract the reusable extraction rules" in last_content:

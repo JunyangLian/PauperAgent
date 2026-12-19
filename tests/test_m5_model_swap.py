@@ -62,7 +62,10 @@ def test_m5_local_matrix_demo_evidence(tmp_path):
     assert rev["same_deployment"]["registry_id"] in rev["teacher_flow_roles"]["role_resolution"]["roles"]["teacher"]["selected"]
     assert rev["teacher_flow_business_requests"] > 0
     assert rev["task"]["role_decision"]["student"]["model_id"] == rev["same_deployment"]["model_id"]
-    assert rev["capability_records_by_role"]["student"] and rev["capability_records_by_role"]["teacher"] == []
+    rev_records = rev["capability_records_by_role"]
+    assert rev_records["student"]
+    # Teacher records come only from Teacher candidate-quality feedback, never from Student delivery feedback
+    assert set(rev_records["teacher"]) <= set(rev_records.get("teacher_candidate_quality") or [])
     # Anomalies specific reasons
     an = ev["anomalies"]
     assert an["incompatible_protocol"]["ok"] is False and "unsupported_provider_type" in an["incompatible_protocol"]["reason"]

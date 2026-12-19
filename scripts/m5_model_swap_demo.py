@@ -223,6 +223,8 @@ def _make_handler(state: MockState):
                 msg = {"role": "assistant", "content": '{"ids":["T1","T2"],"total":35}'}
             elif "Order #X91" in last_content:
                 msg = {"role": "assistant", "content": '{"order_id":"X91","quantity":2}'}
+            elif "Give one short targeted guidance" in last_content:
+                msg = {"role": "assistant", "content": '- Match the exact SKU and source order line; hold when duplicate SKU lacks order_line_no.'}
             elif kind == "retail_demo":
                 msg = {"role": "assistant", "content": json.dumps(DEMO_REVIEW, ensure_ascii=False)}
             elif kind == "retail_learn":
@@ -780,6 +782,11 @@ def run_demo(out_dir: Path) -> dict[str, Any]:
                 "capability_records_by_role": {
                     "student": [k for k in app2.role_capabilities.records if wires["S2"] in k and "|student|" in k],
                     "teacher": [k for k in app2.role_capabilities.records if wires["S2"] in k and "|teacher|" in k],
+                    "teacher_candidate_quality": sorted({
+                        r.get("record_key") for rid, r in (app2.role_capabilities.receipts or {}).items()
+                        if str(rid).startswith("wf_candidate:") and wires["S2"] in str(r.get("record_key") or "")
+                        and "|teacher|" in str(r.get("record_key") or "")
+                    }),
                 },
                 "feedback": fb_rev.get("feedback"),
             }

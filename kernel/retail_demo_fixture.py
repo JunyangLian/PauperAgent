@@ -23,6 +23,11 @@ class RetailDemoClient:
         self.last_completion_metadata = {
             'input_tokens': None, 'output_tokens': None,
             'source': 'scripted_fixture_no_model', 'api_requests': 0}
+        if 'Give one short targeted guidance' in prompt:
+            return ('- Match the requested product to the exact order line SKU.\n'
+                    '- When a SKU maps to multiple lines and the message omits order_line_no, '
+                    'keep it as a hold with ambiguous_order_line.\n'
+                    '- Use the stated quantity and the source order line when line_no is present.')
         if 'Complete one verified after-sales demonstration' in prompt:
             return json.dumps(DEMO_REVIEW, ensure_ascii=False)
         if 'Extract the reusable extraction rules' in prompt:

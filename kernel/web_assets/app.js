@@ -68,7 +68,7 @@
 
 const $ = id => document.getElementById(id);
 const welcome = $('welcome').cloneNode(true);
-const state = {config:null, tree:null, goalId:'', nodeId:'', focusId:'', mode:'assistant', sessionId:'', taskId:'', messages:[], base:[], busy:false, switching:false, initializing:false, scopeEpoch:0, latestJob:null, job:null, repeatHubCandidate:null, repeatHubTeachingCase:'', repeatInputDir:'', repeatOutputParent:'deliveries', repeatDuplicate:null, repeatHubMessage:'', repeatWorkflowKey:'', repeatAdaptive:false};
+const state = {config:null, tree:null, goalId:'', nodeId:'', focusId:'', mode:'assistant', sessionId:'', taskId:'', messages:[], base:[], busy:false, switching:false, initializing:false, scopeEpoch:0, latestJob:null, job:null, repeatHubCandidate:null, repeatHubTeachingCase:'', repeatInputDir:'', repeatOutputParent:'deliveries', repeatDuplicate:null, repeatStudentCheck:null, repeatHubMessage:'', repeatWorkflowKey:'', repeatAdaptive:false};
 state.cooperation={planning:'balanced',implementation:'balanced'}; state.drafts=new Map(); state.uploading=0; state.savingCooperation=false;
 state.memorySharing={enabled:false,revision:0};state.savingSharing=false;
 state.activityOpen=new Map();
@@ -303,7 +303,7 @@ function renderRepeatable(freshCandidate,selectedDemo) {
     card.append(node('p','muted',`${Math.round((item.duration_ms||0)/1000)}秒 · ${tokens}`));
     const fbBar=node('div','feedback-bar');
     const fb=item.feedback;
-    const fbMap={passed:'已验收通过',corrected:'已标记需纠正',failed:'已标记失败'};
+    const fbMap={passed:'已验收通过',corrected:'已标记需纠正',failed:'已标记失败',requirement_changed:'用户变更需求',infra_error:'服务故障',cancelled:'已取消',unknown:'结果未知'};
     const fbLabel=node('span','muted small',fb?`反馈：${fbMap[fb.verdict]||fb.verdict}${fb.deduplicated?'（已去重）':fb.corrected?'（已更正）':''}`:'未收到人工验收反馈（不自动记为 Student 通过）');
     fbBar.append(fbLabel);
     if(item.run_id && (item.student_registry_id || rd?.decisions?.student?.selected)){
@@ -319,7 +319,11 @@ function renderRepeatable(freshCandidate,selectedDemo) {
       passBtn.type='button'; passBtn.addEventListener('click',()=>sendFb('passed'));
       const corrBtn=node('button','secondary-button btn-feedback-correct','需要纠正');
       corrBtn.type='button'; corrBtn.addEventListener('click',()=>sendFb('corrected'));
-      fbBar.append(passBtn,corrBtn);
+      const reqBtn=node('button','secondary-button btn-feedback-requirement','用户变更需求');
+      reqBtn.type='button'; reqBtn.addEventListener('click',()=>sendFb('requirement_changed'));
+      const infraBtn=node('button','secondary-button btn-feedback-infra','服务故障');
+      infraBtn.type='button'; infraBtn.addEventListener('click',()=>sendFb('infra_error'));
+      fbBar.append(passBtn,corrBtn,reqBtn,infraBtn);
     }
     card.append(fbBar);
     panel.append(card);
@@ -1159,6 +1163,23 @@ function repeatCandidateCard(candidate,mode){
     state.repeatHubMessage='';
     refreshRepeatHubConfig().then(()=>{renderRepeatHub();toast(`已发布 ${result.workflow.name} v${result.workflow.version}；可在下方选择该版本运行。`);});
   }));
+  const replay=candidate.student_replay||{};const summary=replay.summary||{};const binding=replay.binding||{};
+  wrap.append(node('p','muted',`证据分层：规则验收=${candidate.acceptance?.passed?'通过':'未通过'}；当前 Student 独立复验=${summary.verdict==='passed'?'通过':(summary.verdict_text||'待复验')}；教学观察=${summary.improvement_text||'证据不足'}${summary.development_replay?'（含一次性指导，仅开发回放）':''}`));
+  if(summary.total!==undefined){
+    wrap.append(node('p','muted',`独立 Student 回放：基线通过 ${summary.baseline_passed_cases??'未报告'}/${summary.total} · 候选通过 ${summary.candidate_passed_cases??'未报告'}/${summary.total} · 修复 ${summary.fixes??0} · 退化 ${summary.regressions??0} · 严重误批 ${summary.severe_false_approvals??0} · 遗漏 ${summary.omissions??0} · 证据覆盖 ${(summary.evidence_states||[]).join('、')||'未报告'}`));
+    const cs=summary.candidate_stats||replay.candidate_stats||{},bs=summary.baseline_stats||replay.baseline_stats||{};
+    wrap.append(node('p','muted',`配对调用：候选 ${cs.calls??'未报告'} 次/${cs.duration_ms??'未报告'}ms/Token ${cs.usage_reported?`${cs.input_tokens??'未报告'}/${cs.output_tokens??'未报告'}`:'未报告'} · 基线 ${bs.calls??'未报告'} 次/${bs.duration_ms??'未报告'}ms/Token ${bs.usage_reported?`${bs.input_tokens??'未报告'}/${bs.output_tokens??'未报告'}`:'未报告'} · 费用 ${summary.cost?.candidate?.status||'未报告'}`));
+    wrap.append(node('p','muted',`回放绑定：Student=${binding.student_model||'未报告'} · 部署=${String(binding.student_deployment_fingerprint||'未报告').slice(0,12)} · 协议=${binding.protocol||'未报告'} · 来源=${binding.model_source||'未报告'}${summary.insufficient_evidence?' · 证据不足':''}`));
+  }
+  const reval=node('button','secondary-button','用当前 Student 复验');reval.type='button';reval.id='repeat-hub-revalidate';
+  reval.addEventListener('click',async()=>{
+    try{
+      const res=await api(`/api/workflows/candidates/${candidate.id}/revalidate`,{});
+      state.repeatHubCandidate={...res.candidate,acceptance:candidate.acceptance||res.candidate.acceptance,_case_id:candidate._case_id};
+      state.repeatHubMessage='';await refreshRepeatHubConfig();renderRepeatHub();toast('已用当前 Student 重新回放并更新候选证据；未自动发布。');
+    }catch(error){toast(error.message);}
+  });
+  wrap.append(reval);
   return wrap;
 }
 function repeatTeachCard(mode,demos){
@@ -1172,6 +1193,23 @@ function repeatTeachCard(mode,demos){
   card.append(select);
   const offline=(mode==='offline');
   card.append(node('p','muted',offline?'模拟回复 · 仅生成本地审核草案；不会发送外部请求。':'真实模型将只收到内置公开示范订单 554495；缺配置时不会自动调用或切换模型。'));
+  const checkBtn=node('button','secondary-button','先测当前 Student（基础流程）');checkBtn.type='button';checkBtn.id='repeat-hub-student-check';
+  const checkConfigured=offline||state.config?.workflow_roles?.configured!==false;
+  if(!checkConfigured)checkBtn.disabled=true;
+  checkBtn.addEventListener('click',async()=>{
+    checkBtn.disabled=true;
+    try{
+      const res=await api('/api/workflows/student-check',{});
+      state.repeatStudentCheck=res;state.repeatHubMessage='';renderRepeatHub();
+      toast(res.message||'已完成当前 Student 基础流程检查。');
+    }catch(error){state.repeatHubMessage=/模型|配置|密钥|凭据/i.test(error.message)?error.message+'。请到模型设置检查 Teacher/Student；系统未自动调用或静默换模。':error.message;renderRepeatHubGuidance();toast(error.message);}
+    finally{checkBtn.disabled=!checkConfigured;}
+  });
+  card.append(checkBtn);
+  if(state.repeatStudentCheck){
+    const sc=state.repeatStudentCheck;const scs=sc.student_replay?.summary||{};
+    card.append(node('p','muted',`基础流程校准：${sc.message||''}${sc.has_baseline?`（通过 ${scs.passed_cases??'未报告'}/${scs.total??'?'} · 推荐 ${sc.recommended==='keep_baseline'?'沿用基础流程':'Teacher 教学'}）`:''}`));
+  }
   const run=node('button','primary-button','生成候选规则');run.type='button';run.id='repeat-hub-teach-run';
   const configured=offline||state.config?.workflow_roles?.configured!==false;
   if(!configured)run.disabled=true;

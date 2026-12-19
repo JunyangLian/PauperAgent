@@ -417,7 +417,7 @@ class WorkflowCandidateStore:
         return self.directory / (checked_candidate_id(candidate_id) + '.json')
 
     def create(self, *, family, base_workflow, rules, source_demonstration_sha256,
-               acceptance, workflow_name='verified-retail-after-sales-review'):
+               acceptance, workflow_name='verified-retail-after-sales-review', extra=None):
         from .persistence import write_json_atomic
         from .retail_flow import compile_rules
         cleaned = compile_rules(rules)
@@ -437,6 +437,10 @@ class WorkflowCandidateStore:
             'acceptance_sha256': digest(acceptance),
             'workflow': None,
         }
+        if isinstance(extra, dict):
+            for key, value in extra.items():
+                if key not in candidate:
+                    candidate[key] = value
         candidate['candidate_sha256'] = digest(candidate)
         self.directory.mkdir(parents=True, exist_ok=True)
         write_json_atomic(self._path(candidate_id), candidate)
@@ -472,6 +476,9 @@ class WorkflowCandidateStore:
                 'acceptance_sha256': value.get('acceptance_sha256'),
                 'candidate_sha256': value.get('candidate_sha256'),
                 'workflow': value.get('workflow'),
+                'student_replay': value.get('student_replay'),
+                'student_binding': value.get('student_binding'),
+                'pending_revalidation': value.get('pending_revalidation'),
             })
         return rows
 
@@ -497,6 +504,21 @@ class WorkflowCandidateStore:
         value['status'] = 'published'
         value['workflow'] = dict(workflow or {})
         value['published_at'] = datetime.now().isoformat(timespec='seconds')
+        value['candidate_sha256'] = digest({key: item for key, item in value.items()
+                                            if key != 'candidate_sha256'})
+        write_json_atomic(self._path(candidate_id), value)
+        return value
+
+    def update_evidence(self, candidate_id, *, student_replay, student_binding,
+                        pending_revalidation=False):
+        """Attach or refresh independent replay evidence; recompute candidate hash."""
+        from .persistence import write_json_atomic
+        value = self.load(candidate_id)
+        if value.get('status') == 'published':
+            raise RepeatableError('published candidate evidence is immutable')
+        value['student_replay'] = student_replay
+        value['student_binding'] = dict(student_binding or {})
+        value['pending_revalidation'] = bool(pending_revalidation)
         value['candidate_sha256'] = digest({key: item for key, item in value.items()
                                             if key != 'candidate_sha256'})
         write_json_atomic(self._path(candidate_id), value)
