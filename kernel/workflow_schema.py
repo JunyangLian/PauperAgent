@@ -129,6 +129,12 @@ def validate_workflow(body):
         elif kind == 'retail_after_sales':
             from .retail_flow import compile_retail_flow
             result['executable'] = compile_retail_flow(body['executable'])
+        elif kind == 'literature_screening':
+            from .literature_flow import compile_literature_flow
+            result['executable'] = compile_literature_flow(body['executable'])
+        elif kind == 'personal_ledger':
+            from .personal_ledger_flow import compile_personal_ledger_flow
+            result['executable'] = compile_personal_ledger_flow(body['executable'])
         elif kind == 'compiled_workflow_v1':
             from .workflow_compiler import compile_compiled_workflow
             result['executable'] = compile_compiled_workflow(body['executable'])

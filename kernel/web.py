@@ -275,6 +275,7 @@ class Workbench:
                 self.recoverable_ids.append(path.stem)
 
     def config(self):
+        self._ensure_template_baselines()
         return {
             "workspace": str(self.root), "workspace_name": self.root.name,
             "product": "PauperAgent", "goal_tree": True,
@@ -317,6 +318,7 @@ class Workbench:
             "repeatable": self.repeatable_runs(),
             "workflows": self.workflow_catalog(),
             "workflow_demos": self.workflow_demos(),
+            "task_templates": self.task_templates(),
             "retail_demo": self.workflow_offline and bool(getattr(self.model, "retail_demo", False)),
             "workflow_candidates": self.workflow_candidates(),
             "workflow_roles": self.workflow_roles(),
@@ -675,18 +677,21 @@ class Workbench:
                                           or audit_policy.get('check_invariants', True)),
                 })
                 continue
-            if family not in {MATERIAL, RETAIL} or exec_kind != family:
+            if family not in {MATERIAL, RETAIL, 'literature_screening', 'personal_ledger'} or exec_kind != family:
                 continue
             rules = executable.get('rules') or {}
             result.append({
                 'name': item['name'], 'version': item['version'],
                 'sha256': item['sha256'], 'frozen_at': item.get('frozen_at', ''),
                 'family': family,
+                'executable_kind': exec_kind,
                 'default': (family == RETAIL
                             and workflow.get('name') == 'retail-after-sales-baseline'),
                 **({'rules_version': RULES_VERSION, 'rules_sha256': rules_digest(rules),
                     'line_selection': rules.get('line_selection', '')}
                    if family == RETAIL and rules else {}),
+                **({'template_config': executable.get('config') or {}}
+                   if exec_kind in {'literature_screening', 'personal_ledger'} else {}),
             })
         return result
 
@@ -723,6 +728,202 @@ class Workbench:
     def workflow_demos(self):
         from .retail_samples import demo_cases
         return demo_cases()
+
+    def _ensure_template_baselines(self):
+        from .repeatable import WorkflowStore
+        from .template_flows import (DEFAULT_WORKFLOW_NAMES, OUTPUT_BY_FAMILY,
+                                     compile_host_template, default_config)
+        try:
+            store = WorkflowStore(self.root)
+            existing = {w.get('family') for w in self.workflow_catalog()}
+            if {'literature_screening', 'personal_ledger'} <= existing:
+                return
+            for family in ('literature_screening', 'personal_ledger'):
+                if family in existing:
+                    continue
+                config = default_config(family)
+                executable = compile_host_template(family, config)
+                output = OUTPUT_BY_FAMILY[family]
+                body = {
+                    'name': DEFAULT_WORKFLOW_NAMES[family], 'family': family,
+                    'applicability': {'task_types': ['repeatable template: ' + family],
+                                      'path_patterns': [output]},
+                    'steps': [
+                        'Read only the declared contract files from the chosen input directory.',
+                        'Apply dynamic params.json fields declared mutable by this workflow.',
+                        'Validate input schema and stop with zero writes on drift or invalid data.',
+                        'Emit a host-validated JSON deliverable and write only after approval.',
+                    ],
+                    'parameters': ['template=' + family],
+                    'outputs': [output],
+                    'checks': ['host contract validation', 'exact score/amount conservation',
+                               'every input item appears once without silent drop'],
+                    'escalations': ['missing_required', 'invalid_input', 'policy_drift',
+                                    'unexpected_input_file'],
+                    'executable': executable,
+                }
+                store.freeze(body, source={'origin': 'template_baseline', 'family': family},
+                             make_current=False)
+        except (OSError, ValueError, KeyError):
+            return
+
+    def task_templates(self):
+        from .template_flows import DEFAULT_WORKFLOW_NAMES, sample_sets, template_catalog
+        self._ensure_template_baselines()
+        workflows = self.workflow_catalog()
+        rows = []
+        for item in template_catalog():
+            samples = [{'id': sample_id, 'label': sample['label'], 'kind': sample['kind'],
+                        'input_dir': 'templates/%s/%s' % (item['family'], sample_id),
+                        'files': sorted(sample['files'])}
+                       for sample_id, sample in sample_sets(item['family']).items()]
+            rows.append({
+                **item,
+                'samples': samples,
+                'workflow_name': DEFAULT_WORKFLOW_NAMES.get(item['family'], ''),
+                'workflows': [w for w in workflows if w.get('family') == item['family']],
+            })
+        return rows
+
+    def template_sample(self, data):
+        from .template_flows import TemplateError, sample_sets
+        family = str((data or {}).get('family') or '')
+        sample_id = str((data or {}).get('sample_id') or '')
+        try:
+            samples = sample_sets(family)
+        except TemplateError as exc:
+            raise RequestError(str(exc), 400) from exc
+        if sample_id not in samples:
+            raise RequestError('未知模板样例。', 404)
+        sample = samples[sample_id]
+        return {'ok': True, 'family': family, 'sample_id': sample_id, 'label': sample['label'],
+                'kind': sample['kind'], 'files': sample['files']}
+
+    def template_load_sample(self, data):
+        from .template_flows import TemplateError, sample_sets
+        family = str((data or {}).get('family') or '')
+        sample_id = str((data or {}).get('sample_id') or '')
+        try:
+            samples = sample_sets(family)
+        except TemplateError as exc:
+            raise RequestError(str(exc), 400) from exc
+        if sample_id not in samples:
+            raise RequestError('未知模板样例。', 404)
+        files = samples[sample_id]['files']
+        rel_dir = 'templates/%s/%s' % (family, sample_id)
+        target_dir = self.root / rel_dir
+        if target_dir.is_symlink():
+            raise RequestError('样例目录不可用（符号链接），已停止写入。', 409)
+        planned = {name: text for name, text in files.items()}
+        existing = {}
+        if target_dir.exists():
+            if not target_dir.is_dir():
+                raise RequestError('样例目录位置已被文件占用，未覆盖。', 409)
+            for name in sorted(planned):
+                path = target_dir / name
+                if path.is_symlink():
+                    raise RequestError('样例文件不可用（符号链接），未覆盖。', 409)
+                if path.exists():
+                    try:
+                        current = path.read_text(encoding='utf-8')
+                    except (OSError, UnicodeError) as exc:
+                        raise RequestError('现有样例文件无法读取：%s' % name, 409) from exc
+                    if current != planned[name]:
+                        raise RequestError('样例目录已有不同内容：%s；已保留现有文件，请先换样例标签或清理该目录。' % (rel_dir + '/' + name), 409)
+                    existing[name] = True
+        target_dir.mkdir(parents=True, exist_ok=True)
+        written = []
+        for name, text in planned.items():
+            path = target_dir / name
+            if path.exists():
+                continue
+            path.write_text(text, encoding='utf-8')
+            written.append(name)
+        return {'ok': True, 'family': family, 'sample_id': sample_id, 'input_dir': rel_dir,
+                'files': sorted(planned), 'written': sorted(written),
+                'existing_verified': sorted(existing), 'label': samples[sample_id]['label'],
+                'kind': samples[sample_id]['kind']}
+
+    def template_preview(self, data):
+        from .template_flows import TemplateError, preview_template, sample_sets
+        data = data or {}
+        family = str(data.get('family') or '')
+        params = data.get('params') if isinstance(data.get('params'), dict) else {}
+        if data.get('sample_id'):
+            try:
+                samples = sample_sets(family)
+            except TemplateError as exc:
+                raise RequestError(str(exc), 400) from exc
+            sample = samples.get(str(data['sample_id']))
+            if sample is None:
+                raise RequestError('未知模板样例。', 404)
+            inputs = sample['files']
+        elif isinstance(data.get('files'), dict) and data['files']:
+            inputs = {}
+            for name, text in data['files'].items():
+                if (not isinstance(name, str) or not isinstance(text, str)
+                        or '/' in name or '\\' in name or name.startswith('.') or len(text) > 200_000):
+                    raise RequestError('导入文件名称或内容无效：%s' % str(name)[:60], 400)
+                inputs[name] = text
+        elif family == 'retail_after_sales' and data.get('input_dir') is not None:
+            try:
+                inputs = self._workflow_inputs({'executable': {'kind': family}}, str(data.get('input_dir') or ''))
+            except RequestError as exc:
+                raise exc
+        else:
+            try:
+                inputs = self._workflow_inputs({'executable': {'kind': family}}, str(data.get('input_dir') or ''))
+            except RequestError as exc:
+                return {'ok': True, 'family': family, 'status': 'needs_review', 'reason': 'input_error',
+                        'issues': [{'code': 'input_error', 'message': str(exc)}],
+                        'output': None, 'preview': [], 'summary': {},
+                        'expected_output_file': {'retail_after_sales': 'after_sales_review.json',
+                                                 'literature_screening': 'screening.json',
+                                                 'personal_ledger': 'ledger.json'}.get(family, 'output.json')}
+        try:
+            result = preview_template(family, inputs, params)
+        except TemplateError as exc:
+            raise RequestError(str(exc), 400) from exc
+        return {'ok': True, **result}
+
+    def template_create_workflow(self, data):
+        from .repeatable import WorkflowStore
+        from .template_flows import TemplateError, build_template_workflow
+        data = data or {}
+        example = data.get('example') if isinstance(data.get('example'), dict) else {}
+        verification = data.get('verification') if isinstance(data.get('verification'), dict) else {}
+        try:
+            body, metadata = build_template_workflow(
+                str(data.get('family') or ''), str(data.get('name') or ''),
+                data.get('params') if isinstance(data.get('params'), dict) else {},
+                data.get('mutable_fields'), data.get('stop_conditions'),
+                example.get('files') if isinstance(example.get('files'), dict) else {},
+                example.get('target'),
+                verification.get('files') if isinstance(verification.get('files'), dict) else {},
+                verification.get('target'),
+            )
+        except TemplateError as exc:
+            text = str(exc)
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict) and parsed.get('issues'):
+                    raise RequestError(str(parsed.get('message') or '样例校验失败'),
+                                       400, payload={'issues': parsed['issues']}) from exc
+            except ValueError:
+                pass
+            raise RequestError(text, 400) from exc
+        store = WorkflowStore(self.root)
+        frozen = store.freeze(
+            body,
+            source={'origin': 'sample_import', 'family': metadata['family'],
+                    'example_sha256': metadata['example_sha256'],
+                    'verification_sha256': metadata['verification_sha256']},
+            make_current=False,
+        )
+        return {'ok': True, 'status': 'frozen', 'checks': metadata['checks'],
+                'workflow': {'name': frozen['name'], 'version': frozen['version'],
+                             'sha256': frozen['sha256'], 'path': frozen.get('path'),
+                             'family': metadata['family']}}
 
     def _workspace_capability_id(self):
         return hashlib.sha256(str(self.root).encode('utf-8')).hexdigest()[:12]
@@ -1554,7 +1755,10 @@ class Workbench:
                 'next_step': '已记录完成的操作不会重复执行；继续完成剩余步骤。'}
 
     def _build_agent(self, session_id, policy, max_steps, coordinator=False, workflow=None):
-        if (workflow or {}).get('family') == 'retail_after_sales' and not self.workflow_offline:
+        host_only = (workflow or {}).get('family') in {'literature_screening', 'personal_ledger'}
+        if host_only:
+            model = self.make_model()
+        elif (workflow or {}).get('family') == 'retail_after_sales' and not self.workflow_offline:
             if (workflow or {}).get('adaptive_routing') or (workflow or {}).get('resume_of'):
                 if self._use_model_pool():
                     from .model_resolution import resolve_role_deployments, build_client_for_deployment
@@ -1608,7 +1812,7 @@ class Workbench:
                 raise RequestError(f'模型池主模型解析失败，拒绝静默回退主模型：{why}。请检查模型配置与角色权限。')
         else:
             model = self.make_model()
-        if hasattr(model, "api_key") and not model.api_key and getattr(model, "auth_mode", "bearer") != "none":
+        if not host_only and hasattr(model, "api_key") and not model.api_key and getattr(model, "auth_mode", "bearer") != "none":
             raise RequestError("请先在本地 .env 填入模型 API Key，然后重启工作台。")
         workspace = WorkspaceContext.build(self.root, repo_root_override=self.root,lightweight=coordinator)
         store = SessionStore(self.root / ".kernel/sessions")
@@ -1704,16 +1908,20 @@ class Workbench:
             from .repeatable import MATERIAL, RETAIL
             exec_kind = executable.get('kind')
             if exec_kind != 'compiled_workflow_v1' and (
-                    workflow_body.get('family') not in {MATERIAL, RETAIL}
+                    workflow_body.get('family') not in {MATERIAL, RETAIL, 'literature_screening', 'personal_ledger'}
                     or exec_kind != workflow_body.get('family')):
                 raise RequestError('此流程类型不支持从工作台运行。')
             if not data.get('prompt'):
                 if exec_kind == 'compiled_workflow_v1':
                     data['prompt'] = '按冻结编译流程「%s」处理当前工作区批次' % workflow_body.get('name', 'compiled')
+                elif workflow_body.get('family') == RETAIL:
+                    data['prompt'] = '按冻结流程审核当前售后批次'
+                elif workflow_body.get('family') == 'literature_screening':
+                    data['prompt'] = '按冻结流程筛选当前文献批次'
+                elif workflow_body.get('family') == 'personal_ledger':
+                    data['prompt'] = '按冻结流程整理当前账本批次'
                 else:
-                    data['prompt'] = ('按冻结流程审核当前售后批次'
-                                      if workflow_body.get('family') == RETAIL
-                                      else '按冻结流程整理当前材料归档批次')
+                    data['prompt'] = '按冻结流程整理当前材料归档批次'
             input_dir = str(workflow_request.get('input_dir') or '').strip()
             if input_dir:
                 relative = Path(input_dir)
@@ -2939,6 +3147,32 @@ class Workbench:
                 except (OSError, UnicodeError) as exc:
                     raise RequestError('售后输入无法读取：%s' % name) from exc
             return inputs
+        if executable.get('kind') in {'literature_screening', 'personal_ledger'}:
+            root = Path(self.root).resolve()
+            base = (root / input_dir).resolve() if input_dir else root
+            if not base.is_relative_to(root):
+                raise RequestError('输入目录越出工作区。')
+            if not base.is_dir():
+                raise RequestError('输入目录不存在：%s' % (input_dir or '工作区根目录'))
+            inputs = {}
+            for path in sorted(base.iterdir()):
+                if path.name.startswith('.') or path.name in {'deliveries', '__pycache__'}:
+                    continue
+                if path.is_symlink():
+                    raise RequestError('输入目录包含符号链接：%s' % path.name)
+                if path.is_dir():
+                    continue
+                if not path.is_file():
+                    continue
+                if path.stat().st_size > 200_000:
+                    raise RequestError('输入文件过大（超过 200KB）：%s' % path.name)
+                try:
+                    inputs[path.name] = path.read_text(encoding='utf-8')
+                except (OSError, UnicodeError) as exc:
+                    raise RequestError('输入文件无法按 UTF-8 读取：%s' % path.name) from exc
+            if not inputs:
+                raise RequestError('输入目录没有可用输入文件：%s' % (input_dir or '工作区根目录'))
+            return inputs
         inputs = {}
         root = Path(self.root).resolve()
         for key in ('index', 'materials'):
@@ -3204,20 +3438,21 @@ class Workbench:
         return plan
 
     def _persist_retail_plan(self, task, frozen, runner, content, inputs_sha256,
-                             input_dir, output_path, frozen_route=None, extra=None):
-        """Persist the retail draft before the first write approval."""
+                             input_dir, output_path, frozen_route=None, extra=None,
+                             kind='retail_after_sales', logical_path='after_sales_review.json'):
+        """Persist the planned deliverable before the first write approval."""
         import hashlib
         import secrets
         from .persistence import write_json_atomic
         plan_id = 'plan_' + secrets.token_hex(12)
         sha256 = hashlib.sha256(content.encode('utf-8')).hexdigest()
         plan = {
-            'version': 1, 'kind': 'retail_after_sales', 'plan_id': plan_id,
+            'version': 1, 'kind': kind, 'plan_id': plan_id,
             'created_at': now(), 'task_id': task.id, 'run_id': runner.run_id,
             'workflow': {'name': frozen['name'], 'version': frozen['version'],
                          'sha256': frozen['sha256']},
             'input_dir': input_dir, 'inputs_sha256': inputs_sha256,
-            'logical_path': 'after_sales_review.json',
+            'logical_path': logical_path,
             'target_path': output_path,
             'draft': {'path': output_path, 'sha256': sha256, 'content': content},
             'writes': [{'path': output_path, 'kind': 'draft',
@@ -3242,7 +3477,8 @@ class Workbench:
                               'path': path.relative_to(self.root).as_posix()}
         return plan
 
-    def _load_retail_workflow_plan(self, ref, frozen, inputs_sha256, input_dir):
+    def _load_retail_workflow_plan(self, ref, frozen, inputs_sha256, input_dir,
+                                   kind='retail_after_sales'):
         import hashlib
         if not isinstance(ref, dict) or not ref.get('plan_id'):
             raise RequestError('该任务没有持久化计划，不能自动续跑；请核对现有文件后重新运行。', 409)
@@ -3257,7 +3493,7 @@ class Workbench:
         actual = self._plan_digest(plan)
         if actual != plan.get('digest') or actual != ref.get('digest'):
             raise RequestError('本批次计划完整性校验失败，不能自动续跑。', 409)
-        if (plan.get('version') != 1 or plan.get('kind') != 'retail_after_sales'
+        if (plan.get('version') != 1 or plan.get('kind') != kind
                 or plan.get('plan_id') != plan_id):
             raise RequestError('本批次计划版本或标识不匹配。', 409)
         origin_id = str(plan.get('task_id', ''))
@@ -3312,9 +3548,10 @@ class Workbench:
             workflow = frozen.get('workflow') or {}
             input_dir = (task.workflow_run or {}).get('input_dir', '')
             inputs = self._workflow_inputs(workflow, input_dir)
-            if (workflow.get('executable') or {}).get('kind') == 'retail_after_sales':
+            kind = (workflow.get('executable') or {}).get('kind')
+            if kind in {'retail_after_sales', 'literature_screening', 'personal_ledger'}:
                 plan = self._load_retail_workflow_plan(
-                    ref, frozen, self._inputs_digest(inputs), input_dir)
+                    ref, frozen, self._inputs_digest(inputs), input_dir, kind=kind)
             else:
                 plan = self._load_workflow_plan(ref, frozen, self._inputs_digest(inputs))
         except RequestError as exc:
@@ -4305,6 +4542,263 @@ class Workbench:
             lines.append('草案未写入：%s。' % write_status)
         return '\n'.join(lines), ('completed' if terminal else 'failed')
 
+    @staticmethod
+    def _template_content_summary(kind, content):
+        """Build a compact host-side result preview from an approved deliverable."""
+        from collections import Counter
+        try:
+            output = json.loads(content)
+        except (TypeError, ValueError):
+            return {'template': kind, 'preview': [], 'summary': {}}
+        if kind == 'literature_screening' and isinstance(output, dict):
+            decisions = output.get('decisions') or []
+            counts = Counter(str(item.get('decision')) for item in decisions if isinstance(item, dict))
+            return {'template': kind, 'preview': decisions, 'summary': {
+                'papers': len(decisions), 'by_decision': dict(counts)}}
+        if kind == 'personal_ledger' and isinstance(output, dict):
+            entries = output.get('entries') or []
+            pending = output.get('pending') or []
+            return {'template': kind, 'preview': [
+                {key: item.get(key) for key in ('entry_id', 'kind', 'category', 'net_expense_cents',
+                                                'linked_entry_id', 'posted_month')}
+                for item in entries if isinstance(item, dict)],
+                'summary': {'entries': len(entries), 'pending': len(pending),
+                            'category_totals': output.get('category_totals') or {},
+                            'total_net_expense_cents': output.get('total_net_expense_cents', 0)}}
+        return {'template': kind, 'preview': [], 'summary': {}}
+
+    def _execute_template_workflow(self, task, agent, task_event, frozen, workflow):
+        """Shared host-only execution for deterministic templates (literature/ledger)."""
+        import secrets
+        from .repeatable import RepeatableRunner
+        from .task_state import TaskState
+        from .template_flows import OUTPUT_BY_FAMILY, execute_host_template
+        executable = workflow.get('executable') or {}
+        kind = executable.get('kind')
+        logical = OUTPUT_BY_FAMILY.get(kind) or 'output.json'
+        wf_run = dict(task.workflow_run or {})
+        input_dir = wf_run.get('input_dir', '')
+        inputs = self._workflow_inputs(workflow, input_dir)
+        inputs_sha256 = self._inputs_digest(inputs)
+        resume_of = wf_run.get('resume_of') or ''
+        runner = RepeatableRunner(None, None, root=self.root, family=kind, offline=True)
+        runner.workflow = {'frozen': frozen, 'workflow': workflow}
+        try:
+            roles = self.workflow_roles(task_signature=kind, workflow_exists=True,
+                                        execution_stage='execute')
+        except Exception:  # noqa: BLE001 - host template can run without model pool roles
+            roles = {'mode': 'host_only', 'configured': False}
+        plan, content, result = None, None, None
+        target_rel = logical
+        if resume_of:
+            plan = self._load_retail_workflow_plan(task.workflow_plan, frozen, inputs_sha256,
+                                                   input_dir, kind=kind)
+            content = plan['draft']['content']
+            target_rel = self._checked_output_rel(plan.get('target_path') or plan['draft']['path'])
+            if plan.get('delivery_id'):
+                task.workflow_run['delivery_id'] = plan['delivery_id']
+            runner.run_id = 'resume_' + secrets.token_hex(8)
+            task_event('workflow_started', {
+                'name': frozen['name'], 'version': frozen['version'],
+                'sha256': frozen['sha256'], 'family': kind, 'executable_kind': kind,
+                'inputs': sorted(inputs), 'roles': roles, 'resume_of': resume_of,
+                'plan_id': plan['plan_id'], 'plan_digest': plan['digest'],
+                'model_calls_expected': 0})
+            task_event('workflow_planned', {
+                'plan_id': plan['plan_id'], 'digest': plan['digest'],
+                'writes': [target_rel], 'resumed': True})
+        else:
+            if task.workflow_run is not None and not task.workflow_run.get('delivery_id'):
+                task.workflow_run['delivery_id'] = task.id[:12]
+            target_rel = self._delivery_relpath(task.id, frozen, task.workflow_run or {},
+                                                logical=logical)
+            probe = self.root / target_rel
+            if probe.is_symlink() or probe.is_dir():
+                raise RequestError('输出路径不可用（已存在目录或符号链接）：%s；请更换输出父目录后重试。' % target_rel)
+            if target_rel != logical and probe.exists():
+                raise RequestError('本批次输出路径已存在文件：%s；已保留现有文件，请新建批次或更换输出父目录。' % target_rel)
+            task_event('workflow_started', {
+                'name': frozen['name'], 'version': frozen['version'],
+                'sha256': frozen['sha256'], 'family': kind, 'executable_kind': kind,
+                'inputs': sorted(inputs), 'roles': roles, 'resume_of': ''})
+            result = execute_host_template(executable, inputs)
+            runner.stages.append({
+                'stage': 'host_' + str(kind), 'role': 'host', 'model': 'engine:' + str(kind),
+                'requested_model': 'engine:' + str(kind), 'response_model': '',
+                'duration_ms': 0, 'input_tokens': None, 'output_tokens': None})
+            content = (result.get('writes') or {}).get(logical)
+            if result.get('status') == 'completed' and content:
+                plan = self._persist_retail_plan(
+                    task, frozen, runner, content, inputs_sha256, input_dir, target_rel,
+                    extra={'output_parent': (task.workflow_run or {}).get('output_parent', ''),
+                           'delivery_id': (task.workflow_run or {}).get('delivery_id', ''),
+                           'request_id': (task.workflow_run or {}).get('request_id', ''),
+                           'deployment_snapshot': {'model_source': 'host_only', 'roles': roles}},
+                    kind=kind, logical_path=logical)
+                task_event('workflow_planned', {
+                    'plan_id': plan['plan_id'], 'digest': plan['digest'],
+                    'writes': [target_rel], 'resumed': False})
+        calls = list(runner.stages)
+        counts = self._stage_counts(calls, offline=False)
+        base = {
+            'name': frozen['name'], 'version': frozen['version'], 'sha256': frozen['sha256'],
+            'family': kind, 'executable_kind': kind, 'roles': roles,
+            'role_decision': roles.get('role_decision') if isinstance(roles, dict) else None,
+            'counts': counts, 'model_calls': 0, 'run_id': runner.run_id,
+            'input_tokens': None, 'output_tokens': None, 'usage_reported': False,
+            'calls': [{'stage': 'host_' + str(kind), 'role': 'host',
+                       'model': 'engine:' + str(kind), 'requested_model': 'engine:' + str(kind),
+                       'response_model': '', 'duration_ms': 0,
+                       'input_tokens': None, 'output_tokens': None}],
+            'inputs_sha256': inputs_sha256, 'resumed': bool(resume_of), 'resume_of': resume_of,
+            'input_dir': input_dir, 'output_path': target_rel, 'logical_path': logical,
+            'delivery_id': str((task.workflow_run or {}).get('delivery_id') or ''),
+            'request_id': str((task.workflow_run or {}).get('request_id') or ''),
+            'plan_id': (plan or {}).get('plan_id', ''), 'plan_digest': (plan or {}).get('digest', ''),
+        }
+        if content is None:
+            reason = str((result or {}).get('reason') or 'template_not_completed')
+            issues = (result or {}).get('issues') or []
+            template_summary = dict((result or {}).get('summary') or {})
+            template_summary.pop('issues', None)
+            summary = dict(base, status='needs_review', reason=reason, issues=issues,
+                           template_summary=template_summary, preview=[],
+                           writes=[], delivery={'written': 0, 'existing_verified': 0,
+                                                'rejected': 0, 'failed': 0, 'conflicts': 0})
+            task.run_id = runner.run_id
+            task.workflow_summary = summary
+            runner.save_run(self.root, status='needs_review', inputs=inputs, writes=[],
+                            prompt=task.prompt, extra={
+                                'task_signature': kind, 'issues': issues,
+                                'template_summary': template_summary,
+                                'output_path': target_rel, 'logical_path': logical,
+                                'inputs_sha256': inputs_sha256, 'task_id': task.id,
+                                'request_id': base['request_id'], 'delivery_id': base['delivery_id'],
+                                'delivery': summary['delivery']})
+            task_event('workflow_partial', summary)
+            detail = '；'.join('%s=%s' % (
+                item.get('file') or item.get('field') or item.get('path') or item.get('tx_id') or 'issue',
+                item.get('message') or item.get('code') or '') for item in issues[:6])
+            return ('模板流程 %s 已停止且零写入：%s%s。' % (
+                frozen['name'], reason, ('；定位：' + detail) if detail else '')), 'failed'
+        state = TaskState.create(task.id, task.prompt, run_id=runner.run_id)
+        agent.current_task_state = state
+        agent.run_store.start_run(state)
+        target = self.root / target_rel
+        guard = {'reason': ''}
+
+        def _plan_still_valid():
+            try:
+                current_inputs = self._workflow_inputs(workflow, input_dir)
+            except RequestError as exc:
+                return '输入不可读取或已缺失：%s' % exc
+            if self._inputs_digest(current_inputs) != inputs_sha256:
+                return '审批期间输入已变化，已终止原计划的写入'
+            if target.is_symlink() or (target.exists() and not target.is_file()):
+                return '目标路径在审批期间发生变化，已终止写入'
+            return ''
+
+        write_status = 'failed'
+        if target.is_symlink():
+            write_status = 'conflict'
+        elif target.exists():
+            try:
+                write_status = ('existing_verified'
+                                if target.read_text(encoding='utf-8') == content else 'conflict')
+            except (OSError, UnicodeError):
+                write_status = 'conflict'
+        else:
+            why = _plan_still_valid()
+            if why:
+                guard['reason'] = why
+                write_status = 'conflict'
+                task_event('workflow_write_blocked', {'path': target_rel, 'reason': why})
+            else:
+                original_approve = agent.approve
+
+                def guarded_approve(name, args, kind_arg='safety'):
+                    allowed = original_approve(name, args, kind_arg)
+                    if (allowed and name == 'write_file' and isinstance(args, dict)
+                            and args.get('path') == target_rel):
+                        reason_now = _plan_still_valid()
+                        if reason_now:
+                            guard['reason'] = reason_now
+                            agent.last_approval_outcome = 'denied'
+                            task_event('workflow_write_blocked', {'path': target_rel, 'reason': reason_now})
+                            return False
+                    return allowed
+
+                agent.approve = guarded_approve
+                try:
+                    agent.execute_tool('write_file', {'path': target_rel, 'content': content})
+                    metadata = dict(getattr(agent, '_last_tool_result_metadata', {}) or {})
+                    tool_status = metadata.get('tool_status') or ''
+                    write_status = ('committed' if tool_status == 'ok' else
+                                    'rejected' if tool_status == 'rejected' else 'failed')
+                finally:
+                    agent.approve = original_approve
+                if write_status == 'committed' and guard['reason']:
+                    write_status = 'conflict'
+        delivery = {'written': int(write_status == 'committed'),
+                    'existing_verified': int(write_status == 'existing_verified'),
+                    'rejected': int(write_status == 'rejected'),
+                    'failed': int(write_status == 'failed'),
+                    'conflicts': int(write_status == 'conflict')}
+        terminal = write_status in {'committed', 'existing_verified'}
+        if guard['reason']:
+            summary_reason = 'write_blocked:' + guard['reason']
+        elif write_status == 'conflict' and target_rel != logical:
+            summary_reason = '输出路径冲突，已保留现有文件；请新建批次或更换输出父目录。'
+        else:
+            summary_reason = ''
+        if not terminal and write_status == 'rejected' and getattr(task, 'workflow_plan', None):
+            if task.id not in self.recoverable_ids:
+                self.recoverable_ids.insert(0, task.id)
+        template_preview = self._template_content_summary(kind, content)
+        summary = dict(base, status='completed' if terminal else 'needs_review',
+                       writes=[{'path': target_rel, 'status': write_status}],
+                       delivery=delivery, preview=template_preview.get('preview', []),
+                       template_summary=template_preview.get('summary', {}),
+                       **({'reason': summary_reason} if summary_reason else {}))
+        task.run_id = runner.run_id
+        task.workflow_summary = summary
+        runner.save_run(self.root, status='completed' if terminal else 'needs_review',
+                        inputs=inputs, writes=[target_rel] if terminal else [],
+                        prompt=task.prompt,
+                        write_contents={target_rel: content} if terminal else {},
+                        extra={'task_signature': kind, 'delivery': delivery,
+                               'template_summary': summary['template_summary'],
+                               'preview': summary['preview'],
+                               'output_path': target_rel, 'logical_path': logical,
+                               'inputs_sha256': inputs_sha256, 'task_id': task.id,
+                               'request_id': base['request_id'], 'delivery_id': base['delivery_id']})
+        task_event('workflow_completed' if terminal else 'workflow_partial', summary)
+        lines = []
+        if resume_of:
+            lines.append('继续原计划 %s：宿主复跑 0 次模型调用，草案沿用已持久化内容。'
+                         % str((plan or {}).get('plan_id', ''))[:19])
+        lines.append('模板 %s v%s（%s · %s）。' % (
+            frozen['name'], frozen['version'], frozen['sha256'][:12], kind))
+        lines.append('产物路径：%s。' % target_rel)
+        if kind == 'literature_screening':
+            lines.append('文献决定 %d 篇：%s。' % (
+                len(summary['preview']),
+                '；'.join('%s=%s/%s' % (row.get('paper_id'), row.get('decision'), row.get('reason_code'))
+                         for row in summary['preview'][:8])))
+        else:
+            lines.append('账本条目 %d 条 · 待核对 %d 条 · 净支出 %d 分 · 分类合计 %s。' % (
+                len(summary['preview']), int(summary['template_summary'].get('pending', 0)),
+                int(summary['template_summary'].get('total_net_expense_cents', 0)),
+                json.dumps(summary['template_summary'].get('category_totals', {}), ensure_ascii=False)))
+        lines.append('计数：模型调用 0 · 宿主执行 %d · 模拟回复 0。' % counts.get('host_executions', 0))
+        if guard['reason']:
+            lines.append('写入已终止：%s；未覆盖任何现有文件。' % guard['reason'])
+        elif write_status == 'conflict':
+            lines.append('现有产物与计划内容不一致，已保留现有文件且未覆盖；请新建批次另存。')
+        elif not terminal:
+            lines.append('产物未写入：%s。' % write_status)
+        return '\n'.join(lines), ('completed' if terminal else 'failed')
+
     def _execute_compiled_workflow(self, task, agent, task_event, frozen, workflow):
         """Execute a frozen compiled_workflow_v1 inside the AST/subprocess sandbox + L1-L4 audit."""
         import secrets
@@ -4482,6 +4976,8 @@ class Workbench:
             return self._execute_compiled_workflow(task, agent, task_event, frozen, workflow)
         if (workflow.get('executable') or {}).get('kind') == 'retail_after_sales':
             return self._execute_retail_workflow(task, agent, task_event, frozen, workflow)
+        if (workflow.get('executable') or {}).get('kind') in {'literature_screening', 'personal_ledger'}:
+            return self._execute_template_workflow(task, agent, task_event, frozen, workflow)
         if (workflow.get('family') != MATERIAL
                 or (workflow.get('executable') or {}).get('kind') != 'material_archive'):
             raise RequestError('此流程类型不支持材料归档。')
@@ -5061,6 +5557,8 @@ def make_server(workbench, port=8765, workspace_manager=None):
                 if path == "/api/workflows/assets":
                     query = parse_qs(urlsplit(self.path).query)
                     return self.reply(200, workbench.workflow_assets(query.get('task_signature', [None])[0]))
+                if path == '/api/templates':
+                    return self.reply(200, {'templates': workbench.task_templates()})
                 if path.startswith("/api/runs/"):
                     return self.reply(200, workbench.run(path.split("/")[-1]))
                 if path.startswith("/api/tasks/"):
@@ -5164,6 +5662,14 @@ def make_server(workbench, port=8765, workspace_manager=None):
                     return self.reply(200, workbench.revalidate_candidate(path.strip('/').split('/')[3], data))
                 if path == '/api/workflows/compiled/freeze':
                     return self.reply(200, workbench.compile_and_freeze_workflow(data))
+                if path == '/api/templates/preview':
+                    return self.reply(200, workbench.template_preview(data))
+                if path == '/api/templates/sample':
+                    return self.reply(200, workbench.template_sample(data))
+                if path == '/api/templates/load-sample':
+                    return self.reply(200, workbench.template_load_sample(data))
+                if path == '/api/templates/create-workflow':
+                    return self.reply(200, workbench.template_create_workflow(data))
                 if path == '/api/workflows/assets/action':
                     return self.reply(200, workbench.workflow_asset_action(data))
                 workflow_parts = path.strip('/').split('/')

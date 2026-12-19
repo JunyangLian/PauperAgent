@@ -68,7 +68,7 @@
 
 const $ = id => document.getElementById(id);
 const welcome = $('welcome').cloneNode(true);
-const state = {config:null, tree:null, goalId:'', nodeId:'', focusId:'', mode:'assistant', sessionId:'', taskId:'', messages:[], base:[], busy:false, switching:false, initializing:false, scopeEpoch:0, latestJob:null, job:null, repeatHubCandidate:null, repeatHubTeachingCase:'', repeatInputDir:'', repeatOutputParent:'deliveries', repeatDuplicate:null, repeatStudentCheck:null, repeatHubMessage:'', repeatWorkflowKey:'', repeatAdaptive:false};
+const state = {config:null, tree:null, goalId:'', nodeId:'', focusId:'', mode:'assistant', sessionId:'', taskId:'', messages:[], base:[], busy:false, switching:false, initializing:false, scopeEpoch:0, latestJob:null, job:null, repeatHubCandidate:null, repeatHubTeachingCase:'', repeatInputDir:'', repeatOutputParent:'deliveries', repeatDuplicate:null, repeatStudentCheck:null, repeatHubMessage:'', repeatWorkflowKey:'', repeatAdaptive:false, templateFamily:'literature_screening', templateParams:{literature_screening:{min_year:2020,max_year:2023}, personal_ledger:{reporting_month:'2026-11',category_keywords:{dining:['coffee','lunch','restaurant'],transport:['metro','taxi','train'],shopping:['book','store','market']}}, retail_after_sales:{line_selection:'source_order_line_for_duplicate_sku'}}, templatePreview:null, templateLoadedSample:null, templateMessage:'', templateCreateFamily:'literature_screening', templateCreateName:'', templateCreateDraft:{exampleFiles:{},exampleTarget:null,verifyFiles:{},verifyTarget:null}, templateCreateResult:null};
 state.cooperation={planning:'balanced',implementation:'balanced'}; state.drafts=new Map(); state.uploading=0; state.savingCooperation=false;
 state.memorySharing={enabled:false,revision:0};state.savingSharing=false;
 state.activityOpen=new Map();
@@ -1351,6 +1351,15 @@ function repeatRunDetailCard(){
     for(const c of calls){list.append(node('p','muted',`${c.stage||'stage'} · ${c.role||'—'} · 请求 ${c.requested_model||c.model||'未报告'} → 返回 ${c.response_model||'未报告'} · ${c.duration_ms??'N/A'} ms · Token ${c.input_tokens??'N/A'}/${c.output_tokens??'N/A'}`));}
     box.append(node('strong','','调用记录'),list);
   }else box.append(node('p','muted','调用记录：未报告'));
+  if((summary?.issues||row.issues||[]).length)box.append(node('p','muted','停止定位：'+(summary.issues||row.issues).map(i=>`${i.file||i.field||i.path||i.tx_id||i.code||''} ${i.message||''}`).join('；')));
+  const templateSummary=summary?.template_summary||row.template_summary;
+  if(templateSummary&&Object.keys(templateSummary).length)box.append(node('p','muted','模板摘要：'+JSON.stringify(templateSummary)));
+  const previewRows=summary?.preview||row.preview||[];
+  if(previewRows.length){
+    const keys=Object.keys(previewRows[0]).slice(0,8);const table=node('table','repeat-decision-table');const head=node('tr','');for(const h of keys)head.append(node('th','',h));table.append(head);
+    for(const r of previewRows.slice(0,12)){const tr=node('tr','');for(const k of keys)tr.append(node('td','',String(r[k]??'')));table.append(tr);}
+    box.append(node('strong','','模板产物预览'),table);
+  }
   const reviews=summary?.reviews||row.reviews||[];
   if(reviews.length){
     const table=node('table','repeat-decision-table');
@@ -1388,6 +1397,164 @@ function repeatAssetsCard(){
   }
   return card;
 }
+function templateParamFields(family, prefix='tpl-param'){
+  const wrap=node('div','template-params');
+  if(family==='literature_screening'){
+    const p=state.templateParams.literature_screening;
+    for(const [key,label] of [['min_year','最小年份 min_year'],['max_year','最大年份 max_year']]){
+      const l=node('label','muted',label+' ');const inp=document.createElement('input');inp.type='number';inp.min='1900';inp.max='2200';inp.id=`${prefix}-literature-${key}`;inp.value=p[key];
+      inp.addEventListener('input',()=>{const v=Number(inp.value);if(Number.isInteger(v))state.templateParams.literature_screening[key]=v;});
+      l.append(inp);wrap.append(l);
+    }
+  }else if(family==='personal_ledger'){
+    const p=state.templateParams.personal_ledger;
+    const l=node('label','muted','报告月份 reporting_month ');const inp=document.createElement('input');inp.type='text';inp.id=`${prefix}-ledger-reporting_month`;inp.placeholder='YYYY-MM';inp.value=p.reporting_month;
+    inp.addEventListener('input',()=>{state.templateParams.personal_ledger.reporting_month=inp.value.trim();});l.append(inp);wrap.append(l);
+    const l2=node('label','muted','分类关键词 JSON（category_keywords）');const ta=document.createElement('textarea');ta.id=`${prefix}-ledger-category_keywords`;ta.rows=3;ta.value=JSON.stringify(p.category_keywords);
+    ta.addEventListener('input',()=>{try{const parsed=JSON.parse(ta.value);if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))state.templateParams.personal_ledger.category_keywords=parsed;}catch{}});l2.append(ta);wrap.append(l2);
+  }else{
+    const p=state.templateParams.retail_after_sales;
+    const l=node('label','muted','同 SKU 行选择（仅预期预览） ');const sel=document.createElement('select');sel.id=`${prefix}-retail-line_selection`;
+    for(const opt of ['source_order_line_for_duplicate_sku','unique_sku_only']){const o=document.createElement('option');o.value=opt;o.textContent=opt;o.selected=opt===p.line_selection;sel.append(o);}
+    sel.addEventListener('change',()=>{state.templateParams.retail_after_sales.line_selection=sel.value;});l.append(sel);wrap.append(l);
+  }
+  return wrap;
+}
+function templatePreviewView(){
+  const holder=node('div','repeat-run');holder.id='template-preview';
+  const pv=state.templatePreview;
+  if(!pv){holder.append(node('p','muted','选择样例并点击「载入并预览」或「刷新预期产物预览」，查看宿主按当前参数计算的预期产物。'));return holder;}
+  holder.append(node('strong','',`预期产物预览 · ${pv.family||''} · 状态 ${pv.status||'未报告'}${pv.reason?'（'+pv.reason+'）':''}`));
+  if((pv.issues||[]).length){for(const item of pv.issues.slice(0,8))holder.append(node('p','muted',`定位：${item.file||item.field||item.path||item.tx_id||''} · ${item.message||item.code||''}`));}
+  const ts=pv.summary||{};
+  if(Object.keys(ts).length)holder.append(node('p','muted','摘要：'+JSON.stringify(ts)));
+  const rows=pv.preview||[];
+  if(rows.length){
+    const keys=Object.keys(rows[0]).slice(0,8);const table=node('table','repeat-decision-table');const head=node('tr','');for(const k of keys)head.append(node('th','',k));table.append(head);
+    for(const r of rows.slice(0,12)){const tr=node('tr','');for(const k of keys)tr.append(node('td','',String(r[k]??'')));table.append(tr);}
+    holder.append(table);
+  }
+  if(pv.output){const pre=document.createElement('pre');pre.id='template-preview-output';pre.style.maxHeight='220px';pre.style.overflow='auto';pre.textContent=JSON.stringify(pv.output,null,2);holder.append(node('strong','','预期输出 JSON（'+String(pv.expected_output_file||'output.json')+'）'),pre);}
+  return holder;
+}
+async function loadTemplateSample(family,sampleId){
+  try{
+    const res=await api('/api/templates/load-sample',{family,sample_id:sampleId});
+    state.templateFamily=family;state.templateLoadedSample={...res};
+    const p=await api('/api/templates/preview',{family,sample_id:sampleId,params:state.templateParams[family]||{}});
+    state.templatePreview={...p,sample_id:sampleId};state.templateMessage='';
+    renderRepeatHub();toast(`已导入样例到 ${res.input_dir}${(res.existing_verified||[]).length?'（相同内容复用，未覆盖）':''}`);
+  }catch(error){state.templateMessage=error.message;renderRepeatHub();toast(error.message);}
+}
+async function refreshTemplatePreview(){
+  const family=state.templateFamily;
+  try{
+    const body={family,params:state.templateParams[family]||{}};
+    if(state.templateLoadedSample?.family===family&&state.templateLoadedSample?.input_dir)body.input_dir=state.templateLoadedSample.input_dir;
+    else{const t=(state.config?.task_templates||[]).find(x=>x.family===family);const s=(t?.samples||[]).find(x=>x.kind==='success')||(t?.samples||[])[0];if(s)body.sample_id=s.id;}
+    const p=await api('/api/templates/preview',body);
+    state.templatePreview={...p};state.templateMessage='';renderRepeatHub();toast('已更新预期产物预览');
+  }catch(error){state.templateMessage=error.message;renderRepeatHub();toast(error.message);}
+}
+function renderTemplatePanel(){
+  const wrap=node('div','repeat-hub-card');wrap.id='template-panel';
+  wrap.append(node('h3','','任务模板与样例（三类可操作任务）'));
+  wrap.append(node('p','muted','模板只支持下列合成/公开格式与明确限制，不宣称任意任务自动学习；三个模板共用冻结版本、审批、历史与恢复。'));
+  const templates=state.config?.task_templates||[];
+  if(!templates.length){wrap.append(node('p','muted','模板目录尚未加载。'));return wrap;}
+  const tabs=node('div','repeat-hub-modes');
+  for(const item of templates){
+    const b=node('button','secondary-button',item.title);b.type='button';b.id='template-tab-'+item.family;b.setAttribute('aria-selected',String(state.templateFamily===item.family));
+    b.addEventListener('click',()=>{state.templateFamily=item.family;state.templatePreview=null;state.templateLoadedSample=null;state.templateMessage='';renderRepeatHub();});
+    tabs.append(b);
+  }
+  wrap.append(tabs);
+  const t=templates.find(x=>x.family===state.templateFamily)||templates[0];
+  const card=node('div','repeat-run');
+  card.append(node('strong','',`${t.title} · 输出 ${t.output} · 已冻结版本 ${(t.workflows||[]).length} 个`));
+  card.append(node('p','muted','支持输入：'+(t.inputs||[]).join('、')));
+  card.append(node('p','muted','格式与限制：'+t.formats));
+  card.append(node('p','muted','停机条件：'+(t.stop_conditions||[]).join('、')));
+  card.append(templateParamFields(t.family));
+  const sbox=node('div','');
+  sbox.append(node('strong','','样例数据（合成、无隐私；每族至少两批成功 + 一次受控异常）'));
+  for(const s of t.samples||[]){
+    const line=node('p','muted',`${s.label} · 输入目录 ${s.input_dir} `);
+    const load=node('button','secondary-button','载入并预览');load.type='button';load.dataset.sample=s.id;load.addEventListener('click',()=>loadTemplateSample(t.family,s.id));
+    const use=node('button','secondary-button','设为复跑输入目录');use.type='button';use.dataset.useSample=s.id;use.disabled=!(state.templateLoadedSample?.family===t.family&&state.templateLoadedSample?.sample_id===s.id);
+    use.addEventListener('click',()=>{state.repeatInputDir=s.input_dir;const w=(t.workflows||[])[0];if(w)state.repeatWorkflowKey=`${w.name}|${w.version}|${w.sha256}`;state.templateMessage='';renderRepeatHub();toast('已设置输入目录与模板流程，请在下方「Student 复跑」运行当前批次并审批。');});
+    line.append(load,use);sbox.append(line);
+  }
+  card.append(sbox);
+  const pvBtn=node('button','primary-button','刷新预期产物预览');pvBtn.type='button';pvBtn.id='template-preview-btn';pvBtn.addEventListener('click',()=>refreshTemplatePreview());
+  card.append(pvBtn);
+  card.append(templatePreviewView());
+  if(state.templateMessage)card.append(node('p','muted',state.templateMessage));
+  wrap.append(card);
+  if(t.creation_supported)wrap.append(renderTemplateCreation(t));
+  else wrap.append(node('p','muted',t.creation_note||'该模板请使用上方教学入口创建流程。'));
+  return wrap;
+}
+function renderTemplateCreation(current){
+  const templates=(state.config?.task_templates||[]).filter(x=>x.creation_supported);
+  const card=node('div','repeat-hub-card');card.id='template-create-panel';
+  card.append(node('h3','','从样例创建流程（最小入口）'));
+  card.append(node('p','muted','选择受支持模板，导入示例输入与目标 JSON，声明可变化字段与停机条件，再提供独立验证样例；服务端用同一宿主规则复算并比对目标 JSON，通过后冻结为新版本（沿用现有编译、校验与审批）。售后模板请使用上方教学与验收入口。'));
+  if(!templates.length)return card;
+  const family=state.templateCreateFamily||templates[0].family;
+  const cf=templates.find(x=>x.family===family)||templates[0];
+  const fl=node('label','muted','模板 ');const sel=document.createElement('select');sel.id='template-create-family';
+  for(const t of templates){const o=document.createElement('option');o.value=t.family;o.textContent=t.title+'（'+t.family+'）';o.selected=t.family===family;sel.append(o);}
+  sel.addEventListener('change',()=>{state.templateCreateFamily=sel.value;state.templateCreateResult=null;renderRepeatHub();});
+  fl.append(sel);card.append(fl);
+  const nl=node('label','muted','流程名称 ');const name=document.createElement('input');name.type='text';name.id='template-create-name';name.placeholder='例如 literature-screening-custom';name.value=state.templateCreateName||'';name.addEventListener('input',()=>{state.templateCreateName=name.value;});nl.append(name);card.append(nl);
+  card.append(node('p','muted','可编辑参数（保存为流程默认值；新批次 params.json 中已声明可变化字段可直接覆盖）：'));
+  card.append(templateParamFields(family,'template-create-param'));
+  const mutableOptions=family==='literature_screening'?['params.min_year','params.max_year']:['params.reporting_month','params.category_keywords'];
+  const mutBox=node('div','');mutBox.append(node('strong','','声明可变化字段：'));
+  for(const field of mutableOptions){const l=node('label','muted');const cb=document.createElement('input');cb.type='checkbox';cb.className='template-mutable-check';cb.value=field;cb.checked=true;l.append(cb,document.createTextNode(' '+field));mutBox.append(l);}
+  card.append(mutBox);
+  const stopBox=node('div','');stopBox.append(node('strong','','声明停机条件：'));
+  for(const item of cf.stop_conditions||[]){const l=node('label','muted');const cb=document.createElement('input');cb.type='checkbox';cb.className='template-stop-check';cb.value=item;cb.checked=true;l.append(cb,document.createTextNode(' '+item));stopBox.append(l);}
+  card.append(stopBox);
+  const draft=state.templateCreateDraft;
+  if(draft.family!==family){state.templateCreateDraft={family,exampleFiles:{},exampleTarget:null,verifyFiles:{},verifyTarget:null};}
+  const cur=state.templateCreateDraft;
+  const status=node('div','muted');status.id='template-create-status';
+  const describe=()=>`示例文件：${Object.keys(cur.exampleFiles).join('、')||'未选择'} · 示例目标 JSON：${cur.exampleTarget?'已读取':'未读取'}；验证文件：${Object.keys(cur.verifyFiles).join('、')||'未选择'} · 验证目标 JSON：${cur.verifyTarget?'已读取':'未读取'}`;
+  const refreshStatus=()=>{if($('template-create-status'))$('template-create-status').textContent=describe();};
+  const readFiles=async(input,key)=>{const files={};for(const file of input.files||[]){files[file.name]=await file.text();}cur[key]=files;refreshStatus();};
+  const readTarget=async(input,key)=>{const file=(input.files||[])[0];if(!file){cur[key]=null;refreshStatus();return;}try{cur[key]=JSON.parse(await file.text());}catch(error){cur[key]=null;state.templateMessage='目标 JSON 解析失败：'+error.message;}refreshStatus();};
+  const makeFileRow=(label,id,multiple,targetId,targetKey)=>{const wrapL=node('div','');const l=node('label','muted',label+' ');const inp=document.createElement('input');inp.type='file';inp.id=id;inp.accept='.json';if(multiple)inp.multiple=true;inp.addEventListener('change',()=>{if(id.includes('files'))readFiles(inp,id.includes('example')?'exampleFiles':'verifyFiles');else readTarget(inp,targetKey);});l.append(inp);wrapL.append(l);return wrapL;};
+  card.append(makeFileRow('示例输入文件（JSON，多选）','template-example-files',true,'',''));
+  card.append(makeFileRow('示例目标 JSON（导入预期输出，用于校验）','template-example-target',false,'','exampleTarget'));
+  card.append(makeFileRow('独立验证样例输入文件（JSON，多选）','template-verify-files',true,'',''));
+  card.append(makeFileRow('独立验证样例目标 JSON','template-verify-target',false,'','verifyTarget'));
+  status.textContent=describe();card.append(status);
+  const submit=node('button','primary-button','校验并冻结新版本');submit.type='button';submit.id='template-create-submit';
+  submit.addEventListener('click',async()=>{
+    const nameVal=($('template-create-name')?.value||'').trim();
+    if(!nameVal){toast('请输入流程名称。');return;}
+    if(!Object.keys(cur.exampleFiles).length||!cur.exampleTarget||!Object.keys(cur.verifyFiles).length||!cur.verifyTarget){toast('请导入示例输入、示例目标 JSON、验证样例输入与目标 JSON。');return;}
+    const mutable=[...document.querySelectorAll('.template-mutable-check:checked')].map(x=>x.value);
+    const stops=[...document.querySelectorAll('.template-stop-check:checked')].map(x=>x.value);
+    if(!mutable.length||!stops.length){toast('请至少声明一个可变化字段与一个停机条件。');return;}
+    submit.disabled=true;
+    try{
+      const res=await api('/api/templates/create-workflow',{family,name:nameVal,params:state.templateParams[family]||{},mutable_fields:mutable,stop_conditions:stops,example:{files:cur.exampleFiles,target:cur.exampleTarget},verification:{files:cur.verifyFiles,target:cur.verifyTarget}});
+      state.templateCreateResult=res;
+      state.repeatWorkflowKey=`${res.workflow.name}|${res.workflow.version}|${res.workflow.sha256}`;
+      state.config=await api('/api/config').catch(()=>state.config);
+      state.templateMessage='';
+      renderRepeatHub();toast(`已冻结 ${res.workflow.name} v${res.workflow.version}（示例与验证样例均通过）。`);
+    }catch(error){state.templateMessage=error.message+(error.issues?('；定位：'+error.issues.map(i=>`${i.sample||''}${i.path||i.file||i.field||i.code||''} ${i.message||''}`).slice(0,4).join('；')):'');renderRepeatHub();toast(error.message);}
+    finally{submit.disabled=false;}
+  });
+  card.append(submit);
+  if(state.templateCreateResult){const r=state.templateCreateResult;card.append(node('p','muted',`已创建：${r.workflow.name} v${r.workflow.version} · sha ${String(r.workflow.sha256).slice(0,12)} · 校验 ${(r.checks||[]).map(c=>c.sample+':'+c.status).join('、')}`));}
+  if(state.templateMessage)card.append(node('p','muted','提示：'+state.templateMessage));
+  return card;
+}
 function renderRepeatHub(){
   const dialog=$('repeat-hub-dialog');if(!dialog)return;
   const mode=repeatHubMode();const cfg=state.config||{};const demo=cfg.repeat_demo_info||{};const info=cfg.repeat_workspace_info||{};
@@ -1417,7 +1584,8 @@ function renderRepeatHub(){
   const body=$('repeat-hub-body');if(!body)return;body.replaceChildren();
   if(mode==='offline'){const note=node('div','repeat-hub-offline-note','模拟回复 · 仅生成本地审核草案。使用独立临时工作区与独立模型池；不读取私人订单、不覆盖真实工作区、不发送外部请求；退出或重置只清理本次演示创建的文件。');body.append(note);}
   else{const wsInfo=state.config?.repeat_workspace_info||{};body.append(node('p','muted',`支持范围：${wsInfo.note||'仅支持零售售后审核模板；不承诺任意任务自动学习。'}`));}
-  const demos=state.config?.workflow_demos||[];if(demos.length)body.append(repeatTeachCard(mode,demos));
+  const demos=state.config?.workflow_demos||[];body.append(renderTemplatePanel());
+  if(demos.length)body.append(repeatTeachCard(mode,demos));
   if(state.repeatHubCandidate)body.append(repeatCandidateCard(state.repeatHubCandidate,mode));
   body.append(repeatWorkflowCard(mode));
   body.append(repeatRunDetailCard());
@@ -1433,6 +1601,7 @@ async function openRepeatHub(){
 }
 function bindRepeatHub(){
   const open=$('open-repeat-hub');if(open)open.addEventListener('click',openRepeatHub);
+  const tplHome=$('open-template-home');if(tplHome)tplHome.addEventListener('click',async()=>{await openRepeatHub();const panel=$('template-panel');if(panel)panel.scrollIntoView({block:'start'});});
   const close=$('close-repeat-hub');if(close)close.addEventListener('click',()=>$('repeat-hub-dialog').close());
   const off=$('repeat-mode-offline');
   if(off)off.addEventListener('click',async()=>{
