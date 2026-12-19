@@ -329,10 +329,12 @@ def paired_replay(base_executable, candidate_rules, call_fn, *,
         improvement_text = '观察到修复'
     if total == 0:
         verdict_text = '证据不足'
-    elif guidance_used:
-        verdict_text = '部分样例经 Teacher 一次性指导后复验，只算开发回放；证据不足，不能据此宣称迁移提升'
     elif not candidate_all_passed:
         verdict_text = '当前 Student 独立回放未全部通过'
+        if guidance_used:
+            verdict_text += '；含一次性指导复验，仅算开发回放；证据不足'
+    elif guidance_used:
+        verdict_text = '部分样例经 Teacher 一次性指导后复验，只算开发回放；证据不足，不能据此宣称迁移提升'
     elif severe_false or omissions:
         verdict_text = '存在严重误批或遗漏'
     elif fixes == 0:
