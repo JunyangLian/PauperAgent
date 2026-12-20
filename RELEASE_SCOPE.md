@@ -1,9 +1,17 @@
 # Release scope
 
-Status: public repository `JunyangLian/PauperAgent`, default branch `master`.
-The latest published portable release is `release-2026-12-19` (commit `c0f0d60`).
-Local product-polish work is developed on `codex/pauperagent-product-polish`
-(not pushed and not released by this round).
+The public repository is [JunyangLian/PauperAgent](https://github.com/JunyangLian/PauperAgent) and its default branch is `master`.
+
+## Windows release 2026-12-20
+
+The [release](https://github.com/JunyangLian/PauperAgent/releases/tag/release-2026-12-20) ships the tested Windows x64 build from `b12be4b`. The subsequent commit `db4bdba` changes only the smoke test tool and its regression tests. The release documentation and screenshot do not change the application.
+
+| Artifact | SHA-256 |
+|---|---|
+| `PauperAgent-windows-x64.zip` | `a1175e7401f5cc2c4b32d7b484d542dd967e596f890f0041c369c914c2324dc2` |
+| `PauperAgent.exe` | `407807637c69556705321244215d1546ce44e930f722afc3ad9969b8c486ba8c` |
+
+The archive is 15,095,789 bytes. Keep the full extracted directory. The desktop build was tested offline, including three template families, approval recovery and window cleanup. The separate live check used the source Workbench on synthetic retail orders.
 
 ## Include in the public package
 

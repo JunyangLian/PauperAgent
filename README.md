@@ -14,6 +14,10 @@
 
 ## 简体中文
 
+**[下载 Windows x64 便携版](https://github.com/JunyangLian/PauperAgent/releases/latest/download/PauperAgent-windows-x64.zip)** · [本版说明与 SHA-256](https://github.com/JunyangLian/PauperAgent/releases/tag/release-2026-12-20)
+
+完整解压后启动 `PauperAgent.exe`。在「重复任务 → 离线体验」试跑售后订单，或打开「任务模板」预览文献筛选与个人账本。三类任务都可以按批次保留交付物。
+
 **PauperAgent 是一个本地优先的 Agent-to-Workflow 工作台：强模型 Agent 把业务规则编译成可审计的工作流（0→1），冻结后的确定性沙箱代码 + 小模型负责重复执行（1→N），教学、验收、发布与复跑都可以在桌面界面完成。**
 
 售后审核、费用报销、工单流转这类高频重复工作，不应该每一单都让大模型从零推理。PauperAgent 让 Teacher Agent 只在三个节点介入——全新业务编译、中途需求变更、异常兜底；日常批次交给冻结版本、小模型窄抽取和沙箱算账，每次写入前经过审批与四层审计。名字里的 Pauper 是英文的「穷鬼」：编译一次、小模型复跑 N 次，把重复批次的模型开销压到穷鬼预算也跑得起——在 `retail_after_sales_v2` 历史盲测中，运行期 Token 比 Supervisor + Worker 多 Agent 基线低约 97.8%。
@@ -96,7 +100,23 @@ flowchart LR
 | 个人账本整理 `personal_ledger` | `ledger.json` | **宿主确定性规则（0 模型调用）**，整数分精确守恒 | `accounts.json`（account_id/channel/owner/name?）、`policy.json`（`policy_version=1`，可选 FX 字段）、`params.json`（`reporting_month`、`category_keywords`）、`txns.json` 或 `bank_txns.json`+`wallet_txns.json`；每笔：`tx_id\|record_id/account_id/timestamp/posted_date/amount_cents(int)/type(purchase\|refund\|transfer\|advance\|reimbursement)/counterparty/memo\|note`，可选 `external_ref/mirror_of/related_account_id/order_ref/currency` | 政策版本漂移零写入；外币且 `requires_fx_rate_lookup=true` → `out_of_capability` 零写入；缺输入/未知文件先定位停止；歧义退款/空 memo/未匹配报销进入 `pending` 不计总额 |
 
 - **从样例创建流程（最小入口）**：选择受支持的 `literature_screening` 或 `personal_ledger` 模板，编辑参数、导入示例输入与目标 JSON、声明可变化字段和停机条件，再导入独立验证样例输入与目标 JSON；服务端用同一宿主规则复算并逐路径比对目标 JSON，通过后冻结新版本。当前入口做的是**参数配置与目标比对**，不训练新模型，不代表跨领域模型教学收益；验证样例必须与示例在业务输入上有效不同（仅空白、键序、文件名或标签变化会被拒绝），独立验证摘要与结论写入冻结收据。售后规则仍通过「教学与验收」的 Teacher 示范 + 当前 Student 独立复验创建。
-- **证据边界**：售后模板可走模型教学与独立 Student 回放；文献与账本为宿主确定性规则模板，不能把三族运行结果合并宣称为跨领域模型教学收益。文献/账本证据由本机 mock 服务或宿主直接产生，真实模型成绩需另做人工冒烟。
+- **验证范围**　售后模板支持模型教学和当前 Student 的独立回放。文献与账本按结构化字段和规则执行，样例用于核对配置和目标产物。
+
+### 2026-12-20 · 连续批次、Student 复验与三类模板
+
+每批交付物默认保存在独立目录。同一输入再次提交时，可以查看历史结果或主动新建批次。下图展示文献筛选写入前的审批界面。
+
+![文献筛选草案的分批输出路径、内容预览和审批选项](assets/screenshots/literature-approval-20261220.png)
+
+| 验收项目 | 本版记录 |
+|---|---|
+| 连续交付 | 本地模拟服务下，普通与自适应模式各完成 10 批，20 份产物分别保存，旧文件哈希保持不变。 |
+| 售后真实模型 | GLM-5.4 完成示范、归纳和回放。DeepSeek Flash 对基础与候选流程分别通过 2/2 个条件，未观察到额外教学收益。 |
+| 最终业务执行 | 全流程共 8 次模型请求，其中最终执行仅调用一次 Flash。红杯退款草案 200 便士，蓝杯因匹配两行而暂缓，写入 1 次，无 Teacher 接管。 |
+| 验证边界 | 复验与最终执行共用公开合成订单 700001。本次验证覆盖这条产品链路，未测量独立新订单迁移、跨领域教学或费用节省。 |
+| 回归 | 桌面构建提交的全量离线测试 1,642 项通过，3 项因缺少历史基准材料跳过。后续验收工具专项回归 28 项通过。 |
+
+参见[验收脚本](scripts/p1_real_smoke.py)、[连续批次测试](tests/test_p0_continuous_batches.py)与[构建版本记录](RELEASE_SCOPE.md)。
 
 ### 版本变更（2026-12-18 · M5 桌面版）
 
@@ -255,6 +275,8 @@ flowchart LR
 
 ### Verification summary
 
+- **2026-12-20** — The desktop app now keeps deliveries in per-batch directories. Standard and adaptive execution each completed ten local test batches without overwrites. In the public synthetic retail check, GLM-5.4 taught the workflow and DeepSeek Flash passed both conditions with both the baseline and candidate rules. No additional teaching gain was observed. Replay and final execution shared order 700001.
+
 - **Tests**: 145 pytest files and 9 frontend test files (74 tests) — `python -X utf8 -m pytest -q`, `node --test "tests/*.test.cjs"`.
 - **2026-12-18 desktop release**: offline packaged acceptance (Chinese/space paths, no-Python launch, UI main paths, port fallback and reopen recovery) with local mock services; no new live model calls. Details: [Release notes](https://github.com/JunyangLian/PauperAgent/releases/tag/release-2026-12-19) and [`docs/M5_CLOSEOUT.md`](docs/M5_CLOSEOUT.md).
 - **Historical blind holdout** (family `retail_after_sales_v2`, N = 50, zero human business code): PauperAgent compiled flow (G2) reached **48/50** with **35,845 runtime tokens** and **1.7 s P50**, versus 26/50 for pure deterministic code (0/19 on ambiguous strata) and 48/50 for a Supervisor+Worker multi-agent baseline at ~1.67M tokens. Evidence: [per-case JSON](https://github.com/JunyangLian/GoalTree-Benchmark/blob/main/docs/evidence/live-v2-teacher-compiled-50cases.json), [compiled spec](https://github.com/JunyangLian/GoalTree-Benchmark/blob/main/docs/evidence/teacher-compiled-retail-v2-spec.json).
@@ -263,6 +285,7 @@ flowchart LR
 
 ### Known limits and provenance
 
-- Local single-user workbench; host paths without AppContainer have no OS-container sandbox (production deployments should back `workflow_sandbox.py` with Docker/Firecracker + seccomp); 32 goals / 500 tasks / 50 levels per workspace; the repeat-task hub currently supports only the built-in `retail_after_sales` template.
-- The portable build is unsigned and relies on the system WebView2 Runtime; it does not bundle Python.
+- This local single-user workbench supports 32 goals, 500 tasks and 50 levels per workspace. Host execution without AppContainer has no OS-level container isolation.
+- The desktop app offers three templates. Retail review supports model teaching and Student replay. Literature screening and personal ledgers use deterministic rules on structured inputs.
+- The unsigned Windows x64 package requires WebView2. Extract the entire ZIP, keeping `PauperAgent.exe` and `_internal` together. No separate Python installation is required.
 - No root LICENSE file is added; the harness originates from [Pico](https://gitee.com/htxoffical/pico) (see [UPSTREAM_NOTICE.md](UPSTREAM_NOTICE.md)); bundled skills include a trimmed adaptation of [Superpowers](https://github.com/obra/superpowers) (MIT); benchmarks live in [GoalTree-Benchmark](https://github.com/JunyangLian/GoalTree-Benchmark).
